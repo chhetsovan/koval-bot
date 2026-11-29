@@ -244,12 +244,21 @@ async def news(u, c):
             lines.append(f"\n{name}: មិនអាចទាញបាន")
     try:
         items = await rss("https://feeds.bbci.co.uk/news/world/rss.xml", 3)
-        titles = await asyncio.gather(*[to_km(t) for t, _ in items])
-        lines.append("\n🌍 ព័ត៌មានពិភពលោក")
-        lines += [f"• {tt}\n{l}" for tt, (_, l) in zip(titles, items)]
+        lines.append("\n🌍 ព័ត៌មានអន្តរជាតិ (សង្ខេប)")
+        summary = None
+        if AI_KEY:
+            summary = await ai("សង្ខេបព័ត៌មានអន្តរជាតិទាំងនេះជាភាសាខ្មែរ ៣ ចំណុចខ្លីៗ (មិនដាក់តំណ):\n"
+                               + "\n".join(t for t, _ in items))
+        if summary:
+            lines.append(summary)
+        else:
+            titles = await asyncio.gather(*[to_km(t) for t, _ in items])
+            lines += [f"• {tt}" for tt in titles]
     except Exception:
         pass
     await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
+
+
 async def tech(u, c): await send_feed(u, "💻 បច្ចេកវិទ្យា", "https://feeds.bbci.co.uk/news/technology/rss.xml")
 SPORT_LEAGUES = [("🏴 Premier League", "eng.1"), ("🇪🇸 La Liga", "esp.1"),
                  ("🇮🇹 Serie A", "ita.1"), ("🇩🇪 Bundesliga", "ger.1"),
@@ -301,14 +310,20 @@ async def sport(u, c):
         lines += [f"• {tt}" for tt in titles]
     except Exception:
         lines.append("មិនអាចទាញព័ត៌មានកីឡាបានទេ")
-    lines += ["", "💡 វាយ /sport 7 ដើម្បីមើលការប្រកួត ៧ ថ្ងៃ"]
-    await u.message.reply_text("\n".join(lines))
+    lines += ["", "🔗 ព័ត៌មានបន្ថែម និងលទ្ធផល:",
+              "Soccerway: https://www.soccerway.com/",
+              "Thscore: https://www.thscore.com/",
+              "NowGoal: https://www.nowgoal.com/",
+              "", "💡 វាយ /sport 7 ដើម្បីមើលការប្រកួត ៧ ថ្ងៃ"]
+    await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
 
 
 WAIT_LOC = {}  # ពេលដែលបានស្នើទីតាំង
 
 
-async def weather_at(lat, lon, name="ទីតាំងរបស់អ្នក"):
+async def weather_at(lat, lon, name=None):
+    if name is None:
+        name = await reverse_name(lat, lon)
     w = await get_json("https://api.open-meteo.com/v1/forecast", latitude=lat,
                        longitude=lon, timezone="auto",
                        current="temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
@@ -325,7 +340,11 @@ async def weather_text(city="Phnom Penh"):
     if not g.get("results"):
         return "រកមិនឃើញទីក្រុងនេះទេ"
     p = g["results"][0]
-    return await weather_at(p["latitude"], p["longitude"], p["name"])
+    parts = []
+    for v in [p.get("admin3") or p.get("admin2") or p.get("name"), p.get("admin1")]:
+        if v and v not in parts:
+            parts.append(v)
+    return await weather_at(p["latitude"], p["longitude"], ", ".join(parts))
 
 
 async def weather(u, c):
@@ -950,10 +969,23 @@ async def daily(u, c):
 
 
 # ---------------------------------------------------------------- [7] international stocks
-STOCKS = [("🚗 Tesla", "TSLA"), ("🎮 NVIDIA", "NVDA"), ("📘 Facebook (Meta)", "META"),
-          ("🔍 Google", "GOOGL"), ("🍎 Apple", "AAPL"), ("🪟 Microsoft", "MSFT"),
-          ("📦 Amazon", "AMZN"), ("🎬 Netflix", "NFLX"), ("💻 Intel", "INTC"),
-          ("🛢 ប្រេងឆៅ WTI", "CL=F")]
+STOCKS = [
+    ("^GSPC", "S&P 500 (ដัชនី)", "ដំណើរការទីផ្សារអាមេរិក"),
+    ("AAPL", "Apple", "ផលិតផលអេឡិចត្រូនិច"), ("MSFT", "Microsoft", "កម្មវិធីកុំព្យូទ័រ"),
+    ("NVDA", "NVIDIA", "ឈីបកុំព្យូទ័រ AI"), ("GOOGL", "Google", "អ៊ីនធឺណិត"),
+    ("AMZN", "Amazon", "ពាណិជ្ជកម្មអនឡាញ"), ("META", "Meta (Facebook)", "បណ្តាញសង្គម"),
+    ("TSLA", "Tesla", "រថយន្តអគ្គិសនី"), ("AVGO", "Broadcom", "ឈីប និងបណ្តាញ"),
+    ("TSM", "TSMC", "ផលិតឈីប"), ("JPM", "JPMorgan", "ធនាគារ"),
+    ("V", "Visa", "ការទូទាត់ប្រាក់"), ("MA", "Mastercard", "ការទូទាត់ប្រាក់"),
+    ("BRK.B", "Berkshire Hathaway", "វិនិយោគ"), ("WMT", "Walmart", "លក់រាយ"),
+    ("COST", "Costco", "លក់រាយ"), ("JNJ", "Johnson & Johnson", "ឱសថ និងសុខភាព"),
+    ("UNH", "UnitedHealth", "ធានារ៉ាប់រងសុខភាព"), ("XOM", "ExxonMobil", "ប្រេងឥន្ធនៈ"),
+    ("PG", "Procter & Gamble", "ផលិតផលប្រើប្រាស់"), ("KO", "Coca-Cola", "ភេសជ្ជៈ"),
+    ("PEP", "PepsiCo", "ភេសជ្ជៈ និងអាហារ"), ("NFLX", "Netflix", "កម្មវិធីកម្សាន្ត"),
+    ("DIS", "Disney", "កម្សាន្ត"), ("AMD", "AMD", "ឈីបកុំព្យូទ័រ"),
+    ("INTC", "Intel", "ឈីបកុំព្យូទ័រ"),
+    ("CL=F", "ប្រេងឆៅ WTI", "តម្លៃប្រេងពិភពលោក"),
+]
 
 
 async def yahoo_quote(sym):
@@ -973,7 +1005,7 @@ async def finnhub_quote(sym):
 
 
 async def quote_any(sym):
-    if sym == "CL=F":  # Finnhub free tier មិនមានប្រេង WTI
+    if sym.startswith("^") or sym == "CL=F":  # Finnhub មិនមានសន្ទស្សន៍ ឬប្រេង
         return await yahoo_quote(sym)
     if not FINNHUB_KEY:
         raise ValueError("FINNHUB_KEY missing")
@@ -984,22 +1016,20 @@ async def stock(u, c):
     wanted = args_text(c).lower()
     items = STOCKS
     if wanted:
-        items = [x for x in STOCKS if wanted in x[1].lower() or wanted in x[0].lower()]
+        items = [x for x in STOCKS if wanted in x[0].lower() or wanted in x[1].lower()]
         if not items:
-            return await u.message.reply_text("ប្រើ /stock ឬ /stock tsla | nvda | meta | googl | aapl | msft | amzn | nflx | intc | cl=f")
-    lines = ["📈 តម្លៃភាគហ៊ុនអន្តរជាតិ (USD)", ""]
-    for label, sym in items:
+            return await u.message.reply_text("ប្រើ /stock ឬ /stock aapl | nvda | tsla | ^gspc | cl=f ...")
+    lines = ["📈 តម្លៃភាគហ៊ុនអន្តរជាតិ និង S&P 500 (USD)", ""]
+    for sym, name, sector in items:
         try:
-            q = await quote_any(sym)
+            price, pct = await quote_any(sym)
         except Exception:
-            q = None
-        if q is None:
-            lines.append(f"{label}: មិនអាចទាញបាន")
+            lines.append(f"• {name}: មិនអាចទាញបាន")
             continue
-        price, pct = q
         arrow = "🟢 ▲" if pct >= 0 else "🔴 ▼"
-        lines.append(f"{label}: ${price:,.2f}  {arrow} {pct:+.2f}%")
-    lines.append("\n⚠️ ភាគហ៊ុនពី Finnhub, ប្រេងពី Yahoo (ឥតគិតថ្លៃ) % គិតពីតម្លៃបិទម្សិលមិញ")
+        lines.append(f"• {name} ({sym}) — {sector}\n  ${price:,.2f}  {arrow} {pct:+.2f}%")
+    lines += ["", "ℹ️ ភាគហ៊ុនពី Finnhub, S&P 500 និងប្រេងពី Yahoo (ឥតគិតថ្លៃ)",
+              "% គិតពីតម្លៃបិទម្សិលមិញ ហើយអាចយឺតជាងការពិត"]
     await u.message.reply_text("\n".join(lines))
 
 
@@ -1219,6 +1249,48 @@ async def forex_cmd(u, c):
     await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
 
 
+async def _delete_job(ctx: ContextTypes.DEFAULT_TYPE):
+    try:
+        await ctx.bot.delete_message(ctx.job.chat_id, ctx.job.data)
+    except Exception:
+        pass
+
+
+async def schedule_delete(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    """គ្រប់សារក្នុងក្រុម (សមាជិក និង bot) នឹងត្រូវលុបបន្ទាប់ពី AUTO_DELETE_SECONDS"""
+    if u.effective_message and u.effective_chat.type in ("group", "supergroup"):
+        c.job_queue.run_once(_delete_job, AUTO_DELETE_SECONDS, chat_id=u.effective_chat.id,
+                             data=u.effective_message.message_id)
+
+
+async def _address(lat, lon, lang):
+    d = await get_json("https://nominatim.openstreetmap.org/reverse", lat=lat, lon=lon,
+                       format="json", zoom=14, addressdetails=1, **{"accept-language": lang})
+    a = d.get("address", {})
+
+    def first(keys):
+        return next((a[k] for k in keys if a.get(k)), "")
+    commune = first(["village", "hamlet", "suburb", "neighbourhood", "quarter"])
+    district = first(["county", "municipality", "city_district", "state_district", "town", "city"])
+    province = first(["state", "province", "region"])
+    return [x for x in (commune, district, province) if x]
+
+
+async def reverse_name(lat, lon):
+    try:
+        km = await _address(lat, lon, "km")
+        en = await _address(lat, lon, "en")
+    except Exception:
+        return "ទីតាំងរបស់អ្នក"
+    if not km and not en:
+        return "ទីតាំងរបស់អ្នក"
+    if not km:
+        return ", ".join(en)
+    if not en or en == km:
+        return ", ".join(km)
+    return f"{', '.join(km)} ({', '.join(en)})"
+
+
 HELP = """🤖 Koval Bot - បញ្ជី Command
 😄 ជជែក: /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact
 ⚽ កីឡា: /fixtures\n🍲 ម្ហូប: /food\n🩺 សុខភាព: /health /exercise /diet /bmr\n📰 ព័ត៌មាន: /news /tech /sport /weather /exchange /gold /stock /crypto /today /holiday /trend
@@ -1335,6 +1407,7 @@ def main():
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_member))
     app.add_handler(MessageHandler(filters.LOCATION, on_location))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, schedule_delete), group=1)
     app.job_queue.run_daily(daily_job, dt.time(7, 0, tzinfo=TZ))
     print("Koval bot is running...")
     app.run_polling()
