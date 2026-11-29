@@ -13,6 +13,7 @@ import json
 import operator
 import os
 import random
+import re
 import xml.etree.ElementTree as ET
 from urllib.parse import quote as url_quote
 from zoneinfo import ZoneInfo
@@ -22,7 +23,7 @@ from telegram import ChatPermissions, Update
 from telegram.ext import (Application, CommandHandler, ContextTypes, Defaults,
                           ExtBot, MessageHandler, filters)
 
-AUTO_DELETE_SECONDS = 3 * 24 * 60 * 60  # លុបសាររបស់ bot បន្ទាប់ពី 3 ថ្ងៃ
+AUTO_DELETE_SECONDS = 24 * 60 * 60  # លុបសាររបស់ bot បន្ទាប់ពី 24 ម៉ោង
 NO_DELETE = {"sendPoll"}   # មិនលុប poll ព្រោះលុបហើយ vote ក៏បាត់
 
 from khmer_food import FOODS
@@ -250,8 +251,58 @@ async def news(u, c):
         pass
     await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
 async def tech(u, c): await send_feed(u, "💻 បច្ចេកវិទ្យា", "https://feeds.bbci.co.uk/news/technology/rss.xml")
+SPORT_LEAGUES = [("🏴 Premier League", "eng.1"), ("🇪🇸 La Liga", "esp.1"),
+                 ("🇮🇹 Serie A", "ita.1"), ("🇩🇪 Bundesliga", "ger.1"),
+                 ("🇫🇷 Ligue 1", "fra.1"), ("🏆 Champions League", "uefa.champions")]
+
+
+LEAGUE_LABELS = {"eng.1": "🏴 Premier League", "esp.1": "🇪🇸 La Liga", "ita.1": "🇮🇹 Serie A",
+                 "ger.1": "🇩🇪 Bundesliga", "fra.1": "🇫🇷 Ligue 1", "uefa.champions": "🏆 Champions League"}
+
+
+async def upcoming_matches(days):
+    now = dt.datetime.now(TZ)
+    rng = f"{now:%Y%m%d}-{(now + dt.timedelta(days=days)):%Y%m%d}"
+    rows = []
+    for slug, label in LEAGUE_LABELS.items():
+        try:
+            d = await get_json(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard", dates=rng)
+        except Exception:
+            continue
+        for ev in d.get("events", []):
+            try:
+                comp = ev["competitions"][0]
+                a = comp["competitors"][0]["team"]["displayName"]
+                b = comp["competitors"][1]["team"]["displayName"]
+                t = dt.datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(TZ)
+            except Exception:
+                continue
+            if t >= now - dt.timedelta(hours=2):
+                rows.append((t, label, a, b))
+    rows.sort(key=lambda x: x[0])
+    return rows[:20]
+
+
 async def sport(u, c):
-    await send_feed(u, "⚽ ព័ត៌មានកីឡា", "https://feeds.bbci.co.uk/sport/rss.xml")
+    raw = args_text(c)
+    days = min(max(int(raw), 1), 7) if raw.isdigit() else 3
+    rows = await upcoming_matches(days)
+    lines = [f"⚽ ការប្រកួតសំខាន់ៗ ({kh_num(days)} ថ្ងៃខាងមុខ)", ""]
+    if not rows:
+        lines.append("គ្មានការប្រកួតក្នុងរយៈពេលនេះទេ")
+    for t, label, a, b in rows:
+        lines.append(f"• ថ្ងៃ{KH_DAYS[t.weekday()]} ទី{kh_num(t.day)} ខែ{KH_MONTHS[t.month - 1]} "
+                     f"ម៉ោង {kh_num(t.strftime('%H:%M'))}")
+        lines.append(f"  {label}: {a} 🆚 {b}")
+    lines += ["", "📰 ព័ត៌មានកីឡាសង្ខេប"]
+    try:
+        items = await rss("https://feeds.bbci.co.uk/sport/rss.xml", 3)
+        titles = await asyncio.gather(*[to_km(t) for t, _ in items])
+        lines += [f"• {tt}" for tt in titles]
+    except Exception:
+        lines.append("មិនអាចទាញព័ត៌មានកីឡាបានទេ")
+    lines += ["", "💡 វាយ /sport 7 ដើម្បីមើលការប្រកួត ៧ ថ្ងៃ"]
+    await u.message.reply_text("\n".join(lines))
 
 
 WAIT_LOC = {}  # ពេលដែលបានស្នើទីតាំង
@@ -290,16 +341,35 @@ async def weather(u, c):
         "ឬវាយ /weather <ឈ្មោះទីក្រុង> ក៏បាន")
 
 
+WAIT_SHARE = {}  # (chat_id, user_id) -> เวลาที่ขอแชร์ទីតាំង
+
+
+async def share_location_cmd(u, c):
+    WAIT_SHARE[(u.effective_chat.id, u.effective_user.id)] = dt.datetime.now(dt.timezone.utc)
+    await u.message.reply_text(
+        "📍 សូមចែករំលែកទីតាំងរបស់អ្នក ក្នុង ៥ នាទី៖\n"
+        "ចុច 📎 → Location → Send Current Location")
+
+
 async def on_location(u: Update, c: ContextTypes.DEFAULT_TYPE):
     key = (u.effective_chat.id, u.effective_user.id)
-    asked = WAIT_LOC.pop(key, None)
-    if not asked or (dt.datetime.now(dt.timezone.utc) - asked).total_seconds() > 300:
-        return  # មិនបានស្នើសុំ /weather ទេ ដូច្នេះមិនឆ្លើយ
+    now = dt.datetime.now(dt.timezone.utc)
+    w = WAIT_LOC.pop(key, None)
+    sh = WAIT_SHARE.pop(key, None)
     loc = u.message.location
-    try:
-        await u.message.reply_text(await weather_at(loc.latitude, loc.longitude))
-    except Exception:
-        await u.message.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
+    if w and (now - w).total_seconds() <= 300:
+        try:
+            await u.message.reply_text(await weather_at(loc.latitude, loc.longitude))
+        except Exception:
+            await u.message.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
+        return
+    if sh and (now - sh).total_seconds() <= 300:
+        await u.message.reply_text(
+            f"📍 {u.effective_user.first_name} បានចែករំលែកទីតាំង\n"
+            f"កូអរដោនេ: {loc.latitude:.5f}, {loc.longitude:.5f}\n"
+            f"🗺 OpenStreetMap: https://www.openstreetmap.org/?mlat={loc.latitude}&mlon={loc.longitude}#map=16/{loc.latitude}/{loc.longitude}\n"
+            f"🌐 Google Maps: https://www.google.com/maps/search/?api=1&query={loc.latitude},{loc.longitude}",
+            disable_web_page_preview=True)
 
 
 async def exchange(u, c):
@@ -1153,7 +1223,7 @@ HELP = """🤖 Koval Bot - បញ្ជី Command
 😄 ជជែក: /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact
 ⚽ កីឡា: /fixtures\n🍲 ម្ហូប: /food\n🩺 សុខភាព: /health /exercise /diet /bmr\n📰 ព័ត៌មាន: /news /tech /sport /weather /exchange /gold /stock /crypto /today /holiday /trend
 🎮 ល្បែង: /quiz /guess /dice /coin /rps /wordgame /math /story /poll /rank
-💹 Forex: /forex\n🛠 ឧបករណ៍: /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask
+💹 Forex: /forex\n🛠 ឧបករណ៍: /location /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask
 👥 ក្រុម: /rules /welcome /birthday /admin /report /warn /mute /stats /daily /help"""
 
 
@@ -1161,10 +1231,29 @@ async def help_cmd(u, c): await u.message.reply_text(HELP)
 
 
 # ---------------------------------------------------------------- text handler
+LINK_RE = re.compile(
+    r"(https?://|www\.|t\.me/|telegram\.me/|facebook\.com|fb\.com|fb\.watch|tiktok\.com|"
+    r"youtube\.com|youtu\.be|bit\.ly|\b[\w-]+\.(com|net|org|kh|io|co|me|info|xyz)\b)", re.I)
+
+
+def has_link(msg):
+    if LINK_RE.search(msg.text or ""):
+        return True
+    return any(e.type in ("url", "text_link") for e in (msg.entities or []))
+
+
 async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     m = u.message
     if not m or not m.text:
         return
+    if u.effective_chat.type in ("group", "supergroup") and has_link(m):
+        if not await is_admin(u, c):
+            try:
+                await m.delete()
+            except Exception:
+                pass
+            return await c.bot.send_message(u.effective_chat.id,
+                f"⛔ {u.effective_user.first_name} មិនអនុញ្ញាតឱ្យផ្ញើតំណក្នុងក្រុមទេ")
     cid, usr = str(u.effective_chat.id), u.effective_user
     if u.effective_chat.type in ("group", "supergroup"):
         if cid not in DATA["daily"] and cid not in DATA.get("daily_off", {}):
@@ -1228,7 +1317,7 @@ COMMANDS = {
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
     "reveal": reveal,
-    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
