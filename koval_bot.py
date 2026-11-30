@@ -791,22 +791,59 @@ async def summary(u, c):
     await u.message.reply_text(r or f"📝 មានសារ {len(h)} ក្នុងអង្គចងចាំ (ត្រូវការ ANTHROPIC_API_KEY ដើម្បីសង្ខេប)")
 
 
+async def short_url(long):
+    try:
+        async with httpx.AsyncClient(timeout=10) as cl:
+            r = await cl.get("https://tinyurl.com/api-create.php", params={"url": long}, headers=HEADERS)
+            r.raise_for_status()
+            t = r.text.strip()
+            return t if t.startswith("http") else long
+    except Exception:
+        return long
+
+
+async def wiki_results(lang, q, n=3):
+    out = []
+    d = await get_json(f"https://{lang}.wikipedia.org/w/api.php", action="query", list="search",
+                       srsearch=q, format="json", srlimit=n)
+    for r in d.get("query", {}).get("search", []):
+        title = r["title"]
+        slug = title.replace(" ", "_")
+        extract = ""
+        try:
+            sm = await get_json(f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{url_quote(slug)}")
+            extract = (sm.get("extract") or "").strip()
+        except Exception:
+            pass
+        if len(extract) > 200:
+            extract = extract[:200].rstrip() + "…"
+        out.append((title, extract, f"https://{lang}.wikipedia.org/wiki/{url_quote(slug)}"))
+    return out
+
+
 async def search(u, c):
     q = args_text(c)
     if not q:
         return await u.message.reply_text("ប្រើ៖ /search <ពាក្យ>\nឧទាហរណ៍: /search អង្គរវត្ត")
-    lines = [f"🔎 ស្វែងរក: {q}", "",
-             f"🌐 Google: https://www.google.com/search?q={url_quote(q)}",
-             f"📚 Wikipedia ខ្មែរ: https://km.wikipedia.org/w/index.php?search={url_quote(q)}"]
     try:
-        d = await get_json("https://en.wikipedia.org/w/api.php", action="query", list="search",
-                           srsearch=q, format="json", srlimit=3)
-        out = [f"• {r['title']}: https://en.wikipedia.org/wiki/{url_quote(r['title'].replace(' ', '_'))}"
-               for r in d["query"]["search"]]
-        if out:
-            lines += ["", "📚 Wikipedia អង់គ្លេស:"] + out
+        results = await wiki_results("km", q)
+        lang = "ខ្មែរ"
+        if not results:
+            results = await wiki_results("en", q)
+            lang = "អង់គ្លេស"
     except Exception:
-        pass
+        results, lang = [], ""
+    lines = [f"🔎 លទ្ធផលស្វែងរក: {q}", ""]
+    if results:
+        lines.append(f"📚 Wikipedia {lang}:")
+        for title, extract, link in results:
+            lines.append(f"• {title}")
+            if extract:
+                lines.append(f"  {extract}")
+            lines.append(f"  🔗 {await short_url(link)}")
+    else:
+        lines.append("📚 មិនមានលទ្ធផល Wikipedia")
+    lines += ["", f"🌐 Google: {await short_url('https://www.google.com/search?q=' + url_quote(q))}"]
     await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
 
 
