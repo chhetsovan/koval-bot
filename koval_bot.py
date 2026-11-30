@@ -221,8 +221,7 @@ async def send_feed(u, title, url, n=5):
 
 
 KH_FEEDS = [("CEN", "https://cen.com.kh/feed"),
-            ("Khmer Breaking News", "https://kbn.news/feed"),
-            ("DAP News", "https://dap-news.com/feed")]
+            ("Khmer Breaking News", "https://kbn.news/feed")]
 
 
 async def to_km(text):
@@ -336,15 +335,22 @@ async def weather_at(lat, lon, name=None):
 
 
 async def weather_text(city="Phnom Penh"):
-    g = await get_json("https://geocoding-api.open-meteo.com/v1/search", name=city, count=1)
-    if not g.get("results"):
-        return "រកមិនឃើញទីក្រុងនេះទេ"
-    p = g["results"][0]
-    parts = []
-    for v in [p.get("admin3") or p.get("admin2") or p.get("name"), p.get("admin1")]:
-        if v and v not in parts:
-            parts.append(v)
-    return await weather_at(p["latitude"], p["longitude"], ", ".join(parts))
+    # Nominatim (OSM) ស្គាល់ឈ្មោះខ្មែរ ដូច្នេះប្រើមុន; បើរកមិនឃើញ ប្រើ Open-Meteo (អង់គ្លេស)
+    lat = lon = None
+    try:
+        r = await get_json("https://nominatim.openstreetmap.org/search", q=city, format="json",
+                           limit=1, **{"accept-language": "km,en"})
+        if r:
+            lat, lon = float(r[0]["lat"]), float(r[0]["lon"])
+    except Exception:
+        pass
+    if lat is None:
+        g = await get_json("https://geocoding-api.open-meteo.com/v1/search", name=city, count=1)
+        if not g.get("results"):
+            return f"រកមិនឃើញ \"{city}\" ទេ 📍 សាកវាយឈ្មោះខេត្ត ឬផ្ញើទីតាំងដោយ /weather"
+        p = g["results"][0]
+        lat, lon = p["latitude"], p["longitude"]
+    return await weather_at(lat, lon, city)
 
 
 async def weather(u, c):
@@ -360,7 +366,7 @@ async def weather(u, c):
         "ឬវាយ /weather <ឈ្មោះទីក្រុង> ក៏បាន")
 
 
-WAIT_SHARE = {}  # (chat_id, user_id) -> เวลาที่ขอแชร์ទីតាំង
+WAIT_SHARE = {}  # (chat_id, user_id) -> ពេលដែលស្នើចែករំលែកទីតាំង
 
 
 async def share_location_cmd(u, c):
@@ -715,20 +721,33 @@ async def calc(u, c):
 
 
 async def convert(u, c):
+    usage = ("ប្រើ៖ /convert <ចំនួន> <ពី> <ទៅ>\n"
+             "ឧទាហរណ៍: /convert 10 USD KHR  |  /convert 10,000 KHR USD\n"
+             "ឬឯកតា: /convert 5 km mi")
+    if len(c.args) != 3:
+        return await u.message.reply_text(usage)
     try:
-        v, a, b = float(c.args[0]), c.args[1].upper(), c.args[2].upper()
-        units = {("KM", "MI"): 0.621371, ("MI", "KM"): 1.609344, ("KG", "LB"): 2.204623,
-                 ("LB", "KG"): 0.453592, ("M", "FT"): 3.28084, ("FT", "M"): 0.3048}
-        if (a, b) in units:
-            return await u.message.reply_text(f"📐 {v} {a} = {v * units[(a, b)]:.2f} {b}")
-        if (a, b) == ("C", "F"):
-            return await u.message.reply_text(f"🌡 {v}°C = {v * 9 / 5 + 32:.1f}°F")
-        if (a, b) == ("F", "C"):
-            return await u.message.reply_text(f"🌡 {v}°F = {(v - 32) * 5 / 9:.1f}°C")
-        r = (await get_json(f"https://open.er-api.com/v6/latest/{a}"))["rates"][b]
-        await u.message.reply_text(f"💱 {v:,} {a} = {v * r:,.2f} {b}")
+        v = float(c.args[0].replace(",", ""))
+    except ValueError:
+        return await u.message.reply_text(usage)
+    a, b = c.args[1].upper(), c.args[2].upper()
+    units = {("KM", "MI"): 0.621371, ("MI", "KM"): 1.609344, ("KG", "LB"): 2.204623,
+             ("LB", "KG"): 0.453592, ("M", "FT"): 3.28084, ("FT", "M"): 0.3048}
+    if (a, b) in units:
+        return await u.message.reply_text(f"📐 {v:,g} {a} = {v * units[(a, b)]:,.2f} {b}")
+    if (a, b) == ("C", "F"):
+        return await u.message.reply_text(f"🌡 {v:,g}°C = {v * 9 / 5 + 32:,.1f}°F")
+    if (a, b) == ("F", "C"):
+        return await u.message.reply_text(f"🌡 {v:,g}°F = {(v - 32) * 5 / 9:,.1f}°C")
+    try:
+        rates = (await get_json("https://open.er-api.com/v6/latest/USD"))["rates"]
     except Exception:
-        await u.message.reply_text("ប្រើ /convert 10 USD KHR  ឬ  /convert 5 km mi")
+        return await u.message.reply_text("មិនអាចទាញអត្រាប្តូរប្រាក់បានទេ 😢")
+    if a not in rates or b not in rates:
+        return await u.message.reply_text(f"រកមិនឃើញរូបិយប័ណ្ណ {a} ឬ {b} ទេ\n\n" + usage)
+    res = v / rates[a] * rates[b]
+    dec = 0 if b in ("KHR", "VND", "JPY", "IDR", "MMK") else 2
+    await u.message.reply_text(f"💱 {v:,.{0 if v == int(v) else 2}f} {a} = {res:,.{dec}f} {b}")
 
 
 async def _fire(ctx: ContextTypes.DEFAULT_TYPE):
@@ -945,11 +964,16 @@ async def build_daily(chat_id):
 
 
 async def daily_job(ctx: ContextTypes.DEFAULT_TYPE):
-    for cid in list(DATA["daily"]):
+    # ក្រុមពី koval_data.json + ក្រុមពី Variables DAILY_CHAT_IDS (ទប់ការបាត់ពេល Redeploy)
+    env_ids = {x.strip() for x in os.getenv("DAILY_CHAT_IDS", "").split(",") if x.strip()}
+    off = DATA.get("daily_off", {})
+    ids = (set(DATA["daily"]) | env_ids) - set(off)
+    print(f"[daily] sending to {len(ids)} chat(s)")
+    for cid in ids:
         try:
             await ctx.bot.send_message(int(cid), await build_daily(cid))
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[daily] failed for {cid}: {e!r}")
 
 
 async def daily(u, c):
@@ -970,7 +994,7 @@ async def daily(u, c):
 
 # ---------------------------------------------------------------- [7] international stocks
 STOCKS = [
-    ("^GSPC", "S&P 500 (ដัชនី)", "ដំណើរការទីផ្សារអាមេរិក"),
+    ("^GSPC", "S&P 500 (សន្ទស្សន៍)", "ដំណើរការទីផ្សារអាមេរិក"),
     ("AAPL", "Apple", "ផលិតផលអេឡិចត្រូនិច"), ("MSFT", "Microsoft", "កម្មវិធីកុំព្យូទ័រ"),
     ("NVDA", "NVIDIA", "ឈីបកុំព្យូទ័រ AI"), ("GOOGL", "Google", "អ៊ីនធឺណិត"),
     ("AMZN", "Amazon", "ពាណិជ្ជកម្មអនឡាញ"), ("META", "Meta (Facebook)", "បណ្តាញសង្គម"),
@@ -1201,7 +1225,7 @@ async def bmr(u, c):
 
 
 FOREX_GLOSSARY = [
-    ("cpi", "CPI (ដัชនីតម្លៃអ្នកប្រើប្រាស់): វាស់អតិផរណា។ ខ្ពស់ជាងការព្យាករណ៍ ជាធម្មតាធ្វើឱ្យរូបិយប័ណ្ណនោះកាន់តែរឹង"),
+    ("cpi", "CPI (សន្ទស្សន៍តម្លៃអ្នកប្រើប្រាស់): វាស់អតិផរណា។ ខ្ពស់ជាងការព្យាករណ៍ ជាធម្មតាធ្វើឱ្យរូបិយប័ណ្ណនោះកាន់តែរឹង"),
     ("nonfarm", "NFP (ការងារក្រៅវិស័យកសិកម្ម): វាស់ការងារថ្មីរបស់សហរដ្ឋអាមេរិក ផលប៉ះពាល់ខ្ពស់ទៅលើទីផ្សារ"),
     ("interest rate", "ការសម្រេចអត្រាការប្រាក់: ធនាគារកណ្តាលកំណត់ថ្លៃខ្ចីប្រាក់ ដែលប៉ះពាល់ដល់រូបិយប័ណ្ណ និងទីផ្សារ"),
     ("fomc", "FOMC: គណៈកម្មការទីផ្សារបើកចំហនៃធនាគារកណ្តាលអាមេរិក ដែលសម្រេចអត្រាការប្រាក់"),
@@ -1289,6 +1313,10 @@ async def reverse_name(lat, lon):
     if not en or en == km:
         return ", ".join(km)
     return f"{', '.join(km)} ({', '.join(en)})"
+
+
+async def chatid(u, c):
+    await u.message.reply_text(f"🆔 Chat ID: {u.effective_chat.id}")
 
 
 HELP = """🤖 Koval Bot - បញ្ជី Command
@@ -1389,7 +1417,7 @@ COMMANDS = {
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
     "reveal": reveal,
-    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
