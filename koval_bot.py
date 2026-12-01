@@ -320,6 +320,20 @@ async def sport(u, c):
 WAIT_LOC = {}  # ពេលដែលបានស្នើទីតាំង
 
 
+WTTR_KH = [("thunder", "ផ្គររន្ទះ ⛈"), ("rain", "ភ្លៀង 🌧"), ("drizzle", "ភ្លៀងរលឹម 🌦"),
+           ("snow", "ព្រិល ❄️"), ("fog", "អ័ព្ទ 🌫"), ("mist", "អ័ព្ទ 🌫"),
+           ("overcast", "ស្រទាប់ពពក ☁️"), ("cloud", "មានពពកខ្លះ ⛅"), ("sunny", "ថ្លា ☀️"),
+           ("clear", "ថ្លា ☀️")]
+
+
+def rain_line(hours):
+    """hours = [(HH:MM, probability)] ដែលមានឱកាសភ្លៀងខ្ពស់"""
+    if not hours:
+        return "☀️ គ្មានភ្លៀងខ្លាំងតាមការព្យាករណ៍ក្នុង ២៤ ម៉ោងខាងមុខ"
+    items = ", ".join(f"{kh_num(h)} ({p}%)" for h, p in hours[:4])
+    return f"☔ ម៉ោងអាចមានភ្លៀង: {items}"
+
+
 async def weather_at(lat, lon, name=None):
     if name is None:
         name = await reverse_name(lat, lon)
@@ -327,20 +341,43 @@ async def weather_at(lat, lon, name=None):
     try:
         w = await get_json(base, latitude=lat, longitude=lon, timezone="auto",
                            current="temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
-                           daily="temperature_2m_max,temperature_2m_min,precipitation_probability_max")
+                           daily="temperature_2m_max,temperature_2m_min",
+                           hourly="precipitation_probability", forecast_days=2)
+        cur, d = w["current"], w.get("daily", {})
+        desc = WX.get(cur.get("weather_code"), "មិនស្គាល់")
+        temp = cur.get("temperature_2m")
+        hi, lo = d.get("temperature_2m_max", [None])[0], d.get("temperature_2m_min", [None])[0]
+        hum, wind = cur.get("relative_humidity_2m"), cur.get("wind_speed_10m")
+        local_now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=w.get("utc_offset_seconds", 0))
+        key = local_now.strftime("%Y-%m-%dT%H:00")
+        hourly = w.get("hourly", {})
+        upcoming = [(t, pr) for t, pr in zip(hourly.get("time", []), hourly.get("precipitation_probability", []))
+                    if t >= key][:24]
+        wet = [(t[11:16], pr) for t, pr in upcoming if pr is not None and pr >= 40]
+        rain = rain_line(wet)
     except Exception as e:
-        print(f"[weather] full request failed for {name}: {e!r}; retrying simple")
-        w = await get_json(base, latitude=lat, longitude=lon, current="temperature_2m,weather_code")
-    cur = w["current"]
-    d = w.get("daily", {})
-    lines = [f"🌤 អាកាសធាតុ {name}", WX.get(cur.get("weather_code"), "មិនស្គាល់"),
-             f"🌡 {cur.get('temperature_2m')}°C"]
-    if d.get("temperature_2m_max") and d.get("temperature_2m_min"):
-        lines[2] += f" (ខ្ពស់ {d['temperature_2m_max'][0]}° / ទាប {d['temperature_2m_min'][0]}°)"
-    if cur.get("relative_humidity_2m") is not None:
-        lines.append(f"💧 សំណើម {cur['relative_humidity_2m']}%  💨 ខ្យល់ {cur.get('wind_speed_10m', '-')} km/h")
-    if d.get("precipitation_probability_max"):
-        lines.append(f"☔ ឱកាសភ្លៀង {d['precipitation_probability_max'][0]}%")
+        print(f"[weather] open-meteo failed for {name}: {e!r}; trying wttr.in")
+        w = await get_json(f"https://wttr.in/{lat},{lon}", format="j1")
+        c0 = w["current_condition"][0]
+        en = c0["weatherDesc"][0]["value"].lower()
+        desc = next((kh for key2, kh in WTTR_KH if key2 in en), en)
+        temp = c0.get("temp_C")
+        day = (w.get("weather") or [{}])[0]
+        hi, lo = day.get("maxtempC"), day.get("mintempC")
+        hum, wind = c0.get("humidity"), c0.get("windspeedKmph")
+        now_hour = dt.datetime.now(TZ).hour
+        wet = []
+        for h in day.get("hourly", []):
+            hr = int(h["time"]) // 100
+            if hr >= now_hour and int(h.get("chanceofrain", 0)) >= 40:
+                wet.append((f"{hr:02d}:00", int(h["chanceofrain"])))
+        rain = rain_line(wet)
+    lines = [f"🌤 អាកាសធាតុ {name}", desc, f"🌡 {temp}°C"]
+    if hi is not None and lo is not None:
+        lines[2] += f" (ខ្ពស់ {hi}° / ទាប {lo}°)"
+    if hum is not None:
+        lines.append(f"💧 សំណើម {hum}%  💨 ខ្យល់ {wind} km/h")
+    lines.append(rain)
     return "\n".join(lines)
 
 
