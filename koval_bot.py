@@ -1452,26 +1452,46 @@ async def horoscope_cmd(u, c):
 
 
 # ---------------------------------------------------------------- [15] fuel & horoscope
-FUEL_KEYS = ["សាំង", "ម៉ាស៊ូត", "ហ្គាស"]
-FUEL_LABEL = {"សាំង": "⛽ សាំង (ប្រេងសាំង)", "ម៉ាស៊ូត": "🛢 ម៉ាស៊ូត (ប្រេងម៉ាស៊ូត)", "ហ្គាស": "🔥 ហ្គាស (LPG)"}
+FUEL_KEYS = ["សាំងធម្មតា", "សាំងស៊ុបពែរ", "ម៉ាស៊ូត", "ហ្គាស"]
+FUEL_ALIAS = {"សាំង": "សាំងធម្មតា", "ធម្មតា": "សាំងធម្មតា", "ស៊ុពារ": "សាំងស៊ុបពែរ",
+              "ស៊ុបពែរ": "សាំងស៊ុបពែរ", "សាំងស៊ុពារ": "សាំងស៊ុបពែរ"}
+FUEL_LABEL = {"សាំងធម្មតា": "⛽ សាំងធម្មតា", "សាំងស៊ុបពែរ": "🚀 សាំងស៊ុបពែរ",
+              "ម៉ាស៊ូត": "🛢 ម៉ាស៊ូត", "ហ្គាស": "🔥 ហ្គាស (LPG)"}
 
 
 def fuel_text():
     f = DATA.get("fuel")
     if not f:
         return None
-    lines = [f"⛽ តម្លៃប្រេងប្រចាំថ្ងៃ (រៀល/លីត្រ) — {f.get('date', '')}"]
+    hist = DATA.get("fuel_hist", [])
+    prev = hist[-2] if len(hist) >= 2 else None
+    lines = ["⛽ តម្លៃប្រេងប្រចាំថ្ងៃ (រៀល/លីត្រ)", f"📅 ថ្ងៃទី {f['date']}", ""]
     for k in FUEL_KEYS:
-        if k in f.get("prices", {}):
-            lines.append(f"• {FUEL_LABEL[k]}: {kh_num(f['prices'][k]):} ៛")
-    lines.append("⚠️ តម្លៃនេះត្រូវបញ្ចូលដោយ admin តាមប្រកាសផ្លូវការ")
+        if k not in f["prices"]:
+            continue
+        cur = f["prices"][k]
+        line = f"• {FUEL_LABEL[k]}: {cur:,} ៛"
+        if prev and k in prev["prices"]:
+            diff = cur - prev["prices"][k]
+            if diff > 0:
+                line += f"  ▲ ឡើង {diff:,} ៛"
+            elif diff < 0:
+                line += f"  ▼ ចុះ {-diff:,} ៛"
+            else:
+                line += "  ➖ មិនប្រែប្រួល"
+        lines.append(line)
+    if prev:
+        lines += ["", f"📊 ប្រៀបធៀបនឹងថ្ងៃទី {prev['date']}"]
+    lines.append("⚠️ តម្លៃ admin បញ្ចូលតាមប្រកាសផ្លូវការ")
     return "\n".join(lines)
 
 
 async def fuel_cmd(u, c):
     t = fuel_text()
     if not t:
-        return await u.message.reply_text("⛽ មិនទាន់មានតម្លៃប្រេងទេ\n(admin: /setfuel សាំង 4500 ម៉ាស៊ូត 4800 ហ្គាស 4000)")
+        return await u.message.reply_text(
+            "⛽ មិនទាន់មានតម្លៃប្រេងទេ\n"
+            "(admin: /setfuel សាំងធម្មតា 4500 សាំងស៊ុបពែរ 5000 ម៉ាស៊ូត 4800 ហ្គាស 4000)")
     await u.message.reply_text(t)
 
 
@@ -1482,18 +1502,28 @@ async def setfuel_cmd(u, c):
     prices = {}
     try:
         for i in range(0, len(args) - 1, 2):
-            name = args[i]
+            name = FUEL_ALIAS.get(args[i], args[i])
             if name in FUEL_KEYS:
                 prices[name] = int(float(args[i + 1].replace(",", "")))
     except ValueError:
         prices = {}
     if not prices:
-        return await u.message.reply_text("ប្រើ៖ /setfuel សាំង 4500 ម៉ាស៊ូត 4800 ហ្គាស 4000")
+        return await u.message.reply_text(
+            "ប្រើ៖ /setfuel សាំងធម្មតា 4500 សាំងស៊ុបពែរ 5000 ម៉ាស៊ូត 4800 ហ្គាស 4000")
     old = DATA.get("fuel", {}).get("prices", {})
-    old.update(prices)
-    DATA["fuel"] = {"prices": old, "date": dt.datetime.now(TZ).strftime("%d-%m-%Y")}
+    current = {FUEL_ALIAS.get(k, k): v for k, v in old.items()}
+    current.update(prices)
+    today = dt.datetime.now(TZ).strftime("%d-%m-%Y")
+    entry = {"date": today, "prices": dict(current)}
+    hist = DATA.setdefault("fuel_hist", [])
+    if hist and hist[-1]["date"] == today:
+        hist[-1] = entry
+    else:
+        hist.append(entry)
+    del hist[:-30]
+    DATA["fuel"] = entry
     save()
-    await u.message.reply_text("✅ បានកែតម្លៃប្រេង\n" + fuel_text())
+    await u.message.reply_text("✅ បានកែតម្លៃប្រេង\n\n" + fuel_text())
 
 
 KH_ZODIAC = [((1, 20), "កាពរីកូន"), ((2, 19), "អាកួរីស"), ((3, 20), "ពីសេស"), ((4, 19), "អារីស"),
