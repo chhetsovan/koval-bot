@@ -993,6 +993,9 @@ async def build_daily(chat_id):
         parts.append("\n📰 ព័ត៌មាន\n" + "\n".join(f"• {t}" for t in titles))
     except Exception:
         pass
+    ft = fuel_text()
+    if ft:
+        parts.append("\n" + ft)
     today_s = dt.datetime.now(TZ).strftime("%d-%m")
     bd = [v["name"] for v in DATA["birthdays"].get(str(chat_id), {}).values() if v["date"] == today_s]
     if bd:
@@ -1373,11 +1376,171 @@ async def checkdel(u, c):
     await u.message.reply_text("\n".join(lines))
 
 
+# ---------------------------------------------------------------- [15] fuel & horoscope
+KH_ANIMALS = ["ជូត", "ឆ្លូវ", "ខាល", "ថោះ", "រោង", "ម្សាញ់", "មមី", "មមែ", "វក", "រកា", "ចចក", "កុរ"]
+KH_SIGNS = [("មករ", 1, 20), ("កុម្ភ", 2, 19), ("មីន", 3, 21), ("មេស", 4, 20), ("វិសភ", 5, 21),
+            ("មិថុន", 6, 21), ("ករ", 7, 23), ("សីហ៍", 8, 23), ("កញ្ញា", 9, 23), ("តុលា", 10, 23),
+            ("វិច្ឆិក", 11, 22), ("ធនូ", 12, 22)]
+FORTUNES = ["ថ្ងៃនេះមានឱកាសល្អសម្រាប់ការងារ ចូរយកចិត្តទុកដាក់លើការសម្រេចចិត្ត 🌟",
+            "អារម្មណ៍ស្ងប់ស្ងាត់ ល្អសម្រាប់ការសន្ទនាជាមួយមនុស្សជិតស្និទ្ធ 💬",
+            "ប្រាក់ចំណូលអាចមានការប្រែប្រួល ចូររក្សាការចំណាយឱ្យបានល្អ 💰",
+            "សុខភាពល្អ ប៉ុន្តែកុំធ្វើការហួសកម្លាំង 🌿",
+            "ថ្ងៃនេះមានមិត្តថ្មីចូលមករក ចូរបើកចិត្តទទួល 🤝",
+            "ការសិក្សា និងការរៀនសូត្របាននាំមកនូវលទ្ធផលល្អ 📚",
+            "កុំប្រញាប់ប្រញាល់ ការអត់ធ្មត់នឹងនាំមកនូវជោគជ័យ 🕊"]
+FUEL_NAMES = {"សាំង": "សាំង (ប្រេងសាំង)", "ម៉ាស៊ូត": "ម៉ាស៊ូត (ប្រេងម៉ាស៊ូត)", "ហ្គាស": "ហ្គាស (LPG)"}
+
+
+def sign_of(month, day):
+    name = KH_SIGNS[-1][0]
+    for n, m, d in KH_SIGNS:
+        if (month, day) >= (m, d):
+            name = n
+    return name
+
+
+async def fuel_cmd(u, c):
+    f = DATA.get("fuel")
+    if not f:
+        return await u.message.reply_text("⛽ មិនទាន់មានតម្លៃប្រេងទេ។ អ៊ីមេលអាចបញ្ចូលដោយ admin តាម /setfuel")
+    lines = [f"⛽ តម្លៃប្រេងប្រចាំថ្ងៃ (រៀល/លីត្រ ឬ គីឡូ)", f"📅 កែចុងក្រោយ: {f['updated']}", ""]
+    for k, v in f["prices"].items():
+        lines.append(f"• {FUEL_NAMES.get(k, k)}: {v:,.0f} រៀល")
+    lines += ["", "⚠️ តម្លៃត្រូវបានបញ្ចូលដោយ admin ដោយដៃ អាចខុសពីតម្លៃផ្លូវការបន្តិច"]
+    await u.message.reply_text("\n".join(lines))
+
+
+async def setfuel_cmd(u, c):
+    if not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
+    pairs = re.findall(r"(សាំង|ម៉ាស៊ូត|ហ្គាស)\s+([\d,\.]+)", args_text(c))
+    if not pairs:
+        return await u.message.reply_text("ប្រើ៖ /setfuel សាំង 4500 ម៉ាស៊ូត 5000 ហ្គាស 4200")
+    prices = {k: float(v.replace(",", "")) for k, v in pairs}
+    DATA["fuel"] = {"updated": dt.datetime.now(TZ).strftime("%d-%m-%Y %H:%M"), "prices": prices}
+    save()
+    await u.message.reply_text("✅ បានកែតម្លៃប្រេង")
+
+
+async def horoscope_cmd(u, c):
+    usage = ("ប្រើ៖ /horoscope <ឆ្នាំកំណើត> [ថ្ងៃ-ខែ]\n"
+             "ឧទាហរណ៍: /horoscope 1995 15-08")
+    if not c.args or not c.args[0].isdigit() or len(c.args[0]) != 4:
+        return await u.message.reply_text(usage)
+    year = int(c.args[0])
+    animal = KH_ANIMALS[(year - 4) % 12]
+    sign_line = ""
+    sign = None
+    if len(c.args) > 1:
+        try:
+            d, m = c.args[1].split("-")
+            dt.date(2000, int(m), int(d))
+            sign = sign_of(int(m), int(d))
+            sign_line = f"♈ រាសី: {sign}\n"
+        except Exception:
+            return await u.message.reply_text(usage)
+    today = dt.datetime.now(TZ)
+    idx = (today.timetuple().tm_yday + (KH_SIGNS.index(next(x for x in KH_SIGNS if x[0] == sign)) if sign else 0)) % len(FORTUNES)
+    fortune = FORTUNES[idx]
+    if AI_KEY and sign:
+        ai_text = await ai(f"សូមផ្តល់ការព្យាករណ៍ហោរាសាស្ត្រខ្លីៗ ១-២ ប្រយោគ សម្រាប់រាសី {sign} ថ្ងៃនេះ ជាភាសាខ្មែរ")
+        fortune = ai_text or fortune
+    await u.message.reply_text(
+        f"🔮 ហោរាសាស្ត្រ ({today:%d-%m-%Y})\n"
+        f"🐾 ឆ្នាំកំណើត {year}: {animal}\n{sign_line}\n✨ {fortune}\n\n"
+        "⚠️ ហោរាសាស្ត្រសម្រាប់កម្សាន្តប៉ុណ្ណោះ")
+
+
+# ---------------------------------------------------------------- [15] fuel & horoscope
+FUEL_KEYS = ["សាំង", "ម៉ាស៊ូត", "ហ្គាស"]
+FUEL_LABEL = {"សាំង": "⛽ សាំង (ប្រេងសាំង)", "ម៉ាស៊ូត": "🛢 ម៉ាស៊ូត (ប្រេងម៉ាស៊ូត)", "ហ្គាស": "🔥 ហ្គាស (LPG)"}
+
+
+def fuel_text():
+    f = DATA.get("fuel")
+    if not f:
+        return None
+    lines = [f"⛽ តម្លៃប្រេងប្រចាំថ្ងៃ (រៀល/លីត្រ) — {f.get('date', '')}"]
+    for k in FUEL_KEYS:
+        if k in f.get("prices", {}):
+            lines.append(f"• {FUEL_LABEL[k]}: {kh_num(f['prices'][k]):} ៛")
+    lines.append("⚠️ តម្លៃនេះត្រូវបញ្ចូលដោយ admin តាមប្រកាសផ្លូវការ")
+    return "\n".join(lines)
+
+
+async def fuel_cmd(u, c):
+    t = fuel_text()
+    if not t:
+        return await u.message.reply_text("⛽ មិនទាន់មានតម្លៃប្រេងទេ\n(admin: /setfuel សាំង 4500 ម៉ាស៊ូត 4800 ហ្គាស 4000)")
+    await u.message.reply_text(t)
+
+
+async def setfuel_cmd(u, c):
+    if not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
+    args = list(c.args)
+    prices = {}
+    try:
+        for i in range(0, len(args) - 1, 2):
+            name = args[i]
+            if name in FUEL_KEYS:
+                prices[name] = int(float(args[i + 1].replace(",", "")))
+    except ValueError:
+        prices = {}
+    if not prices:
+        return await u.message.reply_text("ប្រើ៖ /setfuel សាំង 4500 ម៉ាស៊ូត 4800 ហ្គាស 4000")
+    old = DATA.get("fuel", {}).get("prices", {})
+    old.update(prices)
+    DATA["fuel"] = {"prices": old, "date": dt.datetime.now(TZ).strftime("%d-%m-%Y")}
+    save()
+    await u.message.reply_text("✅ បានកែតម្លៃប្រេង\n" + fuel_text())
+
+
+KH_ZODIAC = [((1, 20), "កាពរីកូន"), ((2, 19), "អាកួរីស"), ((3, 20), "ពីសេស"), ((4, 19), "អារីស"),
+             ((5, 20), "ទូរ៉ូស"), ((6, 20), "ជេមិនី"), ((7, 22), "ខេនស័រ"), ((8, 22), "លេអូ"),
+             ((9, 22), "វឺហ្គោ"), ((10, 22), "លីបរ៉ា"), ((11, 21), "ស្កត់ហ្គីអូ"),
+             ((12, 21), "សាជីតែរ"), ((12, 31), "កាពរីកូន")]
+KH_ANIMALS = ["ជូត", "ឆ្លូវ", "ខាល", "ថោះ", "រោង", "ម្សាញ់", "មមី", "មមែ", "វក", "រកា", "ច", "កុរ"]
+KH_ELEMENTS = {0: "លោហៈ", 1: "លោហៈ", 2: "ទឹក", 3: "ទឹក", 4: "ឈើ", 5: "ឈើ", 6: "ភ្លើង", 7: "ភ្លើង", 8: "ដី", 9: "ដី"}
+HORO_MSGS = ["ថ្ងៃនេះសូមផ្តោតលើការសម្រាកឱ្យបានល្អ 🌙",
+             "ឱកាសល្អសម្រាប់ការទំនាក់ទំនងថ្មី 🤝",
+             "សូមប្រុងប្រយ័ត្នការចំណាយលើរឿងមិនចាំបាច់ 💰",
+             "ការខិតខំនឹងទទួលបានលទ្ធផលល្អ 💪",
+             "ស្តាប់ចិត្តខ្លួនឯង ហើយសម្រេចចិត្តដោយស្ងប់ 🧘",
+             "គ្រួសារ និងមិត្តភក្តិនឹងនាំមកនូវសុភមង្គល ❤️",
+             "ថ្ងៃនេះល្អសម្រាប់ការរៀនអ្វីថ្មី 📚"]
+
+
+def western_sign(m, d):
+    for (em, ed), name in KH_ZODIAC:
+        if (m, d) <= (em, ed):
+            return name
+    return "កាពរីកូន"
+
+
+async def horoscope_cmd(u, c):
+    usage = "ប្រើ៖ /horoscope ថ្ងៃ-ខែ-ឆ្នាំកំណើត\nឧទាហរណ៍: /horoscope 15-04-1995"
+    try:
+        b = dt.datetime.strptime(args_text(c).replace("/", "-"), "%d-%m-%Y").date()
+    except ValueError:
+        return await u.message.reply_text(usage)
+    today = dt.datetime.now(TZ).timetuple().tm_yday
+    sign = western_sign(b.month, b.day)
+    animal = KH_ANIMALS[(b.year - 4) % 12]
+    element = KH_ELEMENTS[b.year % 10]
+    msg = HORO_MSGS[(today + b.day) % len(HORO_MSGS)]
+    await u.message.reply_text(
+        f"🔮 ហោរាសាស្ត្រ\n\n♈ រាសីតាមថ្ងៃកំណើត: {sign}\n"
+        f"🐲 ឆ្នាំកំណើត: {animal} (ធាតុ{element})\n\n"
+        f"✨ ការព្យាករណ៍ថ្ងៃនេះ:\n{msg}\n\n"
+        "⚠️ ជាការកម្សាន្តប៉ុណ្ណោះ មិនមែនជាការសម្រេចចិត្តពិត")
+
+
 HELP = """🤖 Koval Bot - បញ្ជី Command
 😄 ជជែក: /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact
 ⚽ កីឡា: /fixtures\n🍲 ម្ហូប: /food\n🩺 សុខភាព: /health /exercise /diet /bmr\n📰 ព័ត៌មាន: /news /tech /sport /weather /exchange /gold /stock /crypto /today /holiday /trend
 🎮 ល្បែង: /quiz /guess /dice /coin /rps /wordgame /math /story /poll /rank
-💹 Forex: /forex\n🛠 ឧបករណ៍: /location /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask
+⛽ ប្រេង: /fuel\n🔮 ហោរាសាស្ត្រ: /horoscope\n💹 Forex: /forex\n⛽ ប្រេង: /fuel /setfuel\n🔮 ហោរាសាស្ត្រ: /horoscope\n🛠 ឧបករណ៍: /location /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask
 👥 ក្រុម: /rules /welcome /birthday /admin /report /warn /mute /stats /daily /help"""
 
 
@@ -1471,7 +1634,7 @@ COMMANDS = {
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
     "reveal": reveal,
-    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "fuel": fuel_cmd, "setfuel": setfuel_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
