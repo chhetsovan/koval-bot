@@ -503,15 +503,34 @@ async def holiday(u, c):
 
 
 async def trend(u, c):
+    # ទិន្នន័យ pageviews របស់ Wikimedia មកយឺត 1-3 ថ្ងៃ ដូច្នេះសាកថ្ងៃដែលមានទិន្នន័យរួច
+    d, used = None, None
+    now = dt.datetime.now(TZ)
+    for back in range(2, 8):
+        day = now - dt.timedelta(days=back)
+        try:
+            d = await get_json("https://wikimedia.org/api/rest_v1/metrics/pageviews/top/en.wikipedia/"
+                               f"all-access/{day.year}/{day.month:02d}/{day.day:02d}")
+            used = day
+            break
+        except Exception as e:
+            print(f"[trend] no data for {day:%Y-%m-%d}: {e!r}")
+    if not d:
+        return await u.message.reply_text("មិនអាចទាញប្រធានបទពេញនិយមបានទេ 😢 សាកម្តងទៀតពេលក្រោយ")
     try:
-        y = dt.datetime.now(TZ) - dt.timedelta(days=1)
-        d = await get_json("https://wikimedia.org/api/rest_v1/metrics/pageviews/top/en.wikipedia/"
-                           f"all-access/{y.year}/{y.month:02d}/{y.day:02d}")
-        arts = [a["article"].replace("_", " ") for a in d["items"][0]["articles"]
-                if not a["article"].startswith(("Main_Page", "Special:", "Wikipedia:"))][:7]
-        titles = await asyncio.gather(*[to_km(a) for a in arts])
-        await u.message.reply_text("🔥 កំពុងពេញនិយម (Wikipedia)\n" + "\n".join(f"{i+1}. {t}" for i, t in enumerate(titles)))
-    except Exception:
+        arts = [a for a in d["items"][0]["articles"]
+                if not a["article"].startswith(("Main_Page", "Special:", "Wikipedia:"))][:10]
+        names_en = [a["article"].replace("_", " ") for a in arts]
+        names_km = await asyncio.gather(*[to_km(n) for n in names_en])
+        lines = [f"🔥 ប្រធានបទកំពុងពេញនិយម (Wikipedia)",
+                 f"📅 ថ្ងៃទី {used:%d-%m-%Y} · ចំនួនអ្នកមើល (ឧ. ១០,០០០ = ១០ ពាន់ដង)", ""]
+        for i, (a, km, en) in enumerate(zip(arts, names_km, names_en), 1):
+            lines.append(f"{i}. {km}")
+            lines.append(f"    ({en}) · 👁 {a['views']:,} ដង")
+        lines += ["", "ℹ️ ប្រធានបទទាំងនេះជាអ្វីដែលមនុស្សជាច្រើនស្វែងរក ឬអាននៅលើ Wikipedia អង់គ្លេសក្នុងថ្ងៃនោះ"]
+        await u.message.reply_text("\n".join(lines))
+    except Exception as e:
+        print(f"[trend] parse error: {e!r}")
         await u.message.reply_text("មិនអាចទាញប្រធានបទពេញនិយមបានទេ 😢")
 
 
