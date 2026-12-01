@@ -1313,8 +1313,9 @@ async def forex_cmd(u, c):
 async def _delete_job(ctx: ContextTypes.DEFAULT_TYPE):
     try:
         await ctx.bot.delete_message(ctx.job.chat_id, ctx.job.data)
-    except Exception:
-        pass
+        print(f"[autodel] deleted {ctx.job.data} in {ctx.job.chat_id}")
+    except Exception as e:
+        print(f"[autodel] FAILED {ctx.job.data} in {ctx.job.chat_id}: {e!r}")
 
 
 async def schedule_delete(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -1354,6 +1355,22 @@ async def reverse_name(lat, lon):
 
 async def chatid(u, c):
     await u.message.reply_text(f"🆔 Chat ID: {u.effective_chat.id}")
+
+
+async def checkdel(u, c):
+    chat = u.effective_chat
+    if chat.type == "private":
+        return await u.message.reply_text("ពាក្យបញ្ជានេះប្រើក្នុងក្រុមប៉ុណ្ណោះ")
+    me = await c.bot.get_chat_member(chat.id, c.bot.id)
+    can = getattr(me, "can_delete_messages", False)
+    pending = len([j for j in c.job_queue.jobs() if j.callback is _delete_job])
+    lines = ["🔍 ការពិនិត្យលុបស្វ័យប្រវត្តិ",
+             f"• ស្ថានភាព bot: {me.status}",
+             f"• សិទ្ធិលុបសារ: {'✅ មាន' if can or me.status == 'creator' else '❌ គ្មាន (ត្រូវបើកជា Admin)'}",
+             f"• សារកំពុងរង់ចាំលុប: {pending}",
+             f"• ពេលលុប: {AUTO_DELETE_SECONDS // 3600} ម៉ោង",
+             "", "⚠️ បើ Railway Restart សារដែលកំពុងរង់ចាំនឹងមិនត្រូវលុប"]
+    await u.message.reply_text("\n".join(lines))
 
 
 HELP = """🤖 Koval Bot - បញ្ជី Command
@@ -1454,7 +1471,7 @@ COMMANDS = {
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
     "reveal": reveal,
-    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
