@@ -323,15 +323,25 @@ WAIT_LOC = {}  # ពេលដែលបានស្នើទីតាំង
 async def weather_at(lat, lon, name=None):
     if name is None:
         name = await reverse_name(lat, lon)
-    w = await get_json("https://api.open-meteo.com/v1/forecast", latitude=lat,
-                       longitude=lon, timezone="auto",
-                       current="temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
-                       daily="temperature_2m_max,temperature_2m_min,precipitation_probability_max")
-    cur, d = w["current"], w["daily"]
-    return (f"🌤 អាកាសធាតុ {name}\n{WX.get(cur['weather_code'], 'មិនស្គាល់')}\n"
-            f"🌡 {cur['temperature_2m']}°C (ខ្ពស់ {d['temperature_2m_max'][0]}° / ទាប {d['temperature_2m_min'][0]}°)\n"
-            f"💧 សំណើម {cur['relative_humidity_2m']}%  💨 ខ្យល់ {cur['wind_speed_10m']} km/h\n"
-            f"☔ ឱកាសភ្លៀង {d['precipitation_probability_max'][0]}%")
+    base = "https://api.open-meteo.com/v1/forecast"
+    try:
+        w = await get_json(base, latitude=lat, longitude=lon, timezone="auto",
+                           current="temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+                           daily="temperature_2m_max,temperature_2m_min,precipitation_probability_max")
+    except Exception as e:
+        print(f"[weather] full request failed for {name}: {e!r}; retrying simple")
+        w = await get_json(base, latitude=lat, longitude=lon, current="temperature_2m,weather_code")
+    cur = w["current"]
+    d = w.get("daily", {})
+    lines = [f"🌤 អាកាសធាតុ {name}", WX.get(cur.get("weather_code"), "មិនស្គាល់"),
+             f"🌡 {cur.get('temperature_2m')}°C"]
+    if d.get("temperature_2m_max") and d.get("temperature_2m_min"):
+        lines[2] += f" (ខ្ពស់ {d['temperature_2m_max'][0]}° / ទាប {d['temperature_2m_min'][0]}°)"
+    if cur.get("relative_humidity_2m") is not None:
+        lines.append(f"💧 សំណើម {cur['relative_humidity_2m']}%  💨 ខ្យល់ {cur.get('wind_speed_10m', '-')} km/h")
+    if d.get("precipitation_probability_max"):
+        lines.append(f"☔ ឱកាសភ្លៀង {d['precipitation_probability_max'][0]}%")
+    return "\n".join(lines)
 
 
 async def weather_text(city="Phnom Penh"):
@@ -357,7 +367,8 @@ async def weather(u, c):
     if args_text(c):
         try:
             return await u.message.reply_text(await weather_text(args_text(c)))
-        except Exception:
+        except Exception as e:
+            print(f"[weather] /weather failed: {e!r}")
             return await u.message.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
     WAIT_LOC[(u.effective_chat.id, u.effective_user.id)] = dt.datetime.now(dt.timezone.utc)
     await u.message.reply_text(
@@ -385,7 +396,8 @@ async def on_location(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if w and (now - w).total_seconds() <= 300:
         try:
             await u.message.reply_text(await weather_at(loc.latitude, loc.longitude))
-        except Exception:
+        except Exception as e:
+            print(f"[weather] location failed: {e!r}")
             await u.message.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
         return
     if sh and (now - sh).total_seconds() <= 300:
@@ -663,14 +675,6 @@ def detect_lang(t):
 async def _mymemory(text, src, dst):
     d = await get_json("https://api.mymemory.translated.net/get", q=text, langpair=f"{src}|{dst}")
     return d["responseData"]["translatedText"]
-
-
-def detect_lang(t):
-    if any("\u1780" <= ch <= "\u17ff" for ch in t):
-        return "km"
-    if any("\u0e00" <= ch <= "\u0e7f" for ch in t):
-        return "th"
-    return "en"
 
 
 async def translate(u, c):
@@ -1397,77 +1401,6 @@ async def checkdel(u, c):
 
 # ---------------------------------------------------------------- [15] fuel & horoscope
 KH_ANIMALS = ["ជូត", "ឆ្លូវ", "ខាល", "ថោះ", "រោង", "ម្សាញ់", "មមី", "មមែ", "វក", "រកា", "ចចក", "កុរ"]
-KH_SIGNS = [("មករ", 1, 20), ("កុម្ភ", 2, 19), ("មីន", 3, 21), ("មេស", 4, 20), ("វិសភ", 5, 21),
-            ("មិថុន", 6, 21), ("ករ", 7, 23), ("សីហ៍", 8, 23), ("កញ្ញា", 9, 23), ("តុលា", 10, 23),
-            ("វិច្ឆិក", 11, 22), ("ធនូ", 12, 22)]
-FORTUNES = ["ថ្ងៃនេះមានឱកាសល្អសម្រាប់ការងារ ចូរយកចិត្តទុកដាក់លើការសម្រេចចិត្ត 🌟",
-            "អារម្មណ៍ស្ងប់ស្ងាត់ ល្អសម្រាប់ការសន្ទនាជាមួយមនុស្សជិតស្និទ្ធ 💬",
-            "ប្រាក់ចំណូលអាចមានការប្រែប្រួល ចូររក្សាការចំណាយឱ្យបានល្អ 💰",
-            "សុខភាពល្អ ប៉ុន្តែកុំធ្វើការហួសកម្លាំង 🌿",
-            "ថ្ងៃនេះមានមិត្តថ្មីចូលមករក ចូរបើកចិត្តទទួល 🤝",
-            "ការសិក្សា និងការរៀនសូត្របាននាំមកនូវលទ្ធផលល្អ 📚",
-            "កុំប្រញាប់ប្រញាល់ ការអត់ធ្មត់នឹងនាំមកនូវជោគជ័យ 🕊"]
-FUEL_NAMES = {"សាំង": "សាំង (ប្រេងសាំង)", "ម៉ាស៊ូត": "ម៉ាស៊ូត (ប្រេងម៉ាស៊ូត)", "ហ្គាស": "ហ្គាស (LPG)"}
-
-
-def sign_of(month, day):
-    name = KH_SIGNS[-1][0]
-    for n, m, d in KH_SIGNS:
-        if (month, day) >= (m, d):
-            name = n
-    return name
-
-
-async def fuel_cmd(u, c):
-    f = DATA.get("fuel")
-    if not f:
-        return await u.message.reply_text("⛽ មិនទាន់មានតម្លៃប្រេងទេ។ អ៊ីមេលអាចបញ្ចូលដោយ admin តាម /setfuel")
-    lines = [f"⛽ តម្លៃប្រេងប្រចាំថ្ងៃ (រៀល/លីត្រ ឬ គីឡូ)", f"📅 កែចុងក្រោយ: {f['updated']}", ""]
-    for k, v in f["prices"].items():
-        lines.append(f"• {FUEL_NAMES.get(k, k)}: {v:,.0f} រៀល")
-    lines += ["", "⚠️ តម្លៃត្រូវបានបញ្ចូលដោយ admin ដោយដៃ អាចខុសពីតម្លៃផ្លូវការបន្តិច"]
-    await u.message.reply_text("\n".join(lines))
-
-
-async def setfuel_cmd(u, c):
-    if not await is_admin(u, c):
-        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
-    pairs = re.findall(r"(សាំង|ម៉ាស៊ូត|ហ្គាស)\s+([\d,\.]+)", args_text(c))
-    if not pairs:
-        return await u.message.reply_text("ប្រើ៖ /setfuel សាំង 4500 ម៉ាស៊ូត 5000 ហ្គាស 4200")
-    prices = {k: float(v.replace(",", "")) for k, v in pairs}
-    DATA["fuel"] = {"updated": dt.datetime.now(TZ).strftime("%d-%m-%Y %H:%M"), "prices": prices}
-    save()
-    await u.message.reply_text("✅ បានកែតម្លៃប្រេង")
-
-
-async def horoscope_cmd(u, c):
-    usage = ("ប្រើ៖ /horoscope <ឆ្នាំកំណើត> [ថ្ងៃ-ខែ]\n"
-             "ឧទាហរណ៍: /horoscope 1995 15-08")
-    if not c.args or not c.args[0].isdigit() or len(c.args[0]) != 4:
-        return await u.message.reply_text(usage)
-    year = int(c.args[0])
-    animal = KH_ANIMALS[(year - 4) % 12]
-    sign_line = ""
-    sign = None
-    if len(c.args) > 1:
-        try:
-            d, m = c.args[1].split("-")
-            dt.date(2000, int(m), int(d))
-            sign = sign_of(int(m), int(d))
-            sign_line = f"♈ រាសី: {sign}\n"
-        except Exception:
-            return await u.message.reply_text(usage)
-    today = dt.datetime.now(TZ)
-    idx = (today.timetuple().tm_yday + (KH_SIGNS.index(next(x for x in KH_SIGNS if x[0] == sign)) if sign else 0)) % len(FORTUNES)
-    fortune = FORTUNES[idx]
-    if AI_KEY and sign:
-        ai_text = await ai(f"សូមផ្តល់ការព្យាករណ៍ហោរាសាស្ត្រខ្លីៗ ១-២ ប្រយោគ សម្រាប់រាសី {sign} ថ្ងៃនេះ ជាភាសាខ្មែរ")
-        fortune = ai_text or fortune
-    await u.message.reply_text(
-        f"🔮 ហោរាសាស្ត្រ ({today:%d-%m-%Y})\n"
-        f"🐾 ឆ្នាំកំណើត {year}: {animal}\n{sign_line}\n✨ {fortune}\n\n"
-        "⚠️ ហោរាសាស្ត្រសម្រាប់កម្សាន្តប៉ុណ្ណោះ")
 
 
 # ---------------------------------------------------------------- [15] fuel & horoscope
@@ -1484,7 +1417,7 @@ def fuel_text():
         return None
     hist = DATA.get("fuel_hist", [])
     prev = hist[-2] if len(hist) >= 2 else None
-    lines = ["⛽ តម្លៃប្រេងប្រចាំថ្ងៃ (រៀល/លីត្រ)", f"📅 ថ្ងៃទី {f['date']}", ""]
+    lines = ["⛽ តម្លៃប្រចាំថ្ងៃ (រៀល/លីត្រ)", f"📅 ថ្ងៃទី {f['date']}", ""]
     for k in FUEL_KEYS:
         if k not in f["prices"]:
             continue
@@ -1509,7 +1442,7 @@ async def fuel_cmd(u, c):
     t = fuel_text()
     if not t:
         return await u.message.reply_text(
-            "⛽ មិនទាន់មានតម្លៃប្រេងទេ\n"
+            "⛽ មិនទាន់មានតម្លៃទេ\n"
             "(admin: /setfuel សាំងធម្មតា 4500 សាំងស៊ុបពែរ 5000 ម៉ាស៊ូត 4800 ហ្គាស 4000)")
     await u.message.reply_text(t)
 
@@ -1542,7 +1475,7 @@ async def setfuel_cmd(u, c):
     del hist[:-30]
     DATA["fuel"] = entry
     save()
-    await u.message.reply_text("✅ បានកែតម្លៃប្រេង\n\n" + fuel_text())
+    await u.message.reply_text("✅ បានកែតម្លៃ\n\n" + fuel_text())
 
 
 KH_ZODIAC = [((1, 20), "កាពរីកូន"), ((2, 19), "អាកួរីស"), ((3, 20), "ពីសេស"), ((4, 19), "អារីស"),
@@ -1585,12 +1518,20 @@ async def horoscope_cmd(u, c):
         "⚠️ ជាការកម្សាន្តប៉ុណ្ណោះ មិនមែនជាការសម្រេចចិត្តពិត")
 
 
-HELP = """🤖 Koval Bot - បញ្ជី Command
-😄 ជជែក: /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact
-⚽ កីឡា: /fixtures\n🍲 ម្ហូប: /food\n🩺 សុខភាព: /health /exercise /diet /bmr\n📰 ព័ត៌មាន: /news /tech /sport /weather /exchange /gold /stock /crypto /today /holiday /trend
-🎮 ល្បែង: /quiz /guess /dice /coin /rps /wordgame /math /story /poll /rank
-⛽ ប្រេង: /fuel\n🔮 ហោរាសាស្ត្រ: /horoscope\n💹 Forex: /forex\n⛽ ប្រេង: /fuel /setfuel\n🔮 ហោរាសាស្ត្រ: /horoscope\n🛠 ឧបករណ៍: /location /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask
-👥 ក្រុម: /rules /welcome /birthday /admin /report /warn /mute /stats /daily /help"""
+HELP = "\n".join([
+    "🤖 Koval Bot - បញ្ជី Command",
+    "😄 ជជែក: /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact",
+    "⚽ កីឡា: /sport /fixtures",
+    "🍲 ម្ហូប: /food",
+    "🩺 សុខភាព: /health /exercise /diet /bmr",
+    "📰 ព័ត៌មាន: /news /tech /weather /exchange /gold /stock /crypto /today /holiday /trend",
+    "⛽ តម្លៃ: /fuel /setfuel",
+    "🔮 ហោរាសាស្ត្រ: /horoscope",
+    "💹 Forex: /forex",
+    "🎮 ល្បែង: /quiz /guess /dice /coin /rps /wordgame /math /story /poll /rank /reveal",
+    "🛠 ឧបករណ៍: /location /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask",
+    "👥 ក្រុម: /rules /welcome /birthday /admin /report /warn /mute /stats /daily /help",
+])
 
 
 async def help_cmd(u, c): await u.message.reply_text(HELP)
