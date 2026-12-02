@@ -5,6 +5,7 @@ Run:      BOT_TOKEN=xxxx python koval_bot.py
 Optional: ANTHROPIC_API_KEY=xxxx  (សម្រាប់ /ask, /summary និងជជែកឆ្លាតវៃ)
 """
 import asyncio
+import time
 import ast
 import csv
 import io
@@ -23,7 +24,8 @@ from telegram import ChatPermissions, Update
 from telegram.ext import (Application, CommandHandler, ContextTypes, Defaults,
                           ExtBot, MessageHandler, filters)
 
-AUTO_DELETE_SECONDS = 24 * 60 * 60  # លុបសាររបស់ bot បន្ទាប់ពី 24 ម៉ោង
+BOT_DELETE_SECONDS = 5 * 60 * 60        # សារ bot លុបបន្ទាប់ពី 5 ម៉ោង
+MEMBER_DELETE_SECONDS = 24 * 60 * 60  # សារសមាជិកក្នុងក្រុម លុបបន្ទាប់ពី 24 ម៉ោង
 NO_DELETE = {"sendPoll"}   # មិនលុប poll ព្រោះលុបហើយ vote ក៏បាត់
 
 from khmer_food import FOODS
@@ -33,7 +35,9 @@ AI_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 AI_MODEL = os.getenv("AI_MODEL", "claude-sonnet-5-5")
 FINNHUB_KEY = os.getenv("FINNHUB_KEY", "").strip()
 TZ = ZoneInfo("Asia/Phnom_Penh")
-DATA_FILE = "koval_data.json"
+DATA_DIR = os.getenv("DATA_DIR", ".")
+os.makedirs(DATA_DIR, exist_ok=True)
+DATA_FILE = os.path.join(DATA_DIR, "koval_data.json")
 
 SYSTEM = ("អ្នកគឺជា Bot ឈ្មោះ Koval ក្នុង Telegram Group។ ឆ្លើយជាភាសាខ្មែរ (ឬតាមភាសាដែលគេប្រើ) "
           "ស្និទ្ធស្នាល ខ្លី មិនលើស ៥ ប្រយោគ ប្រើ emoji សមរម្យ មិនប្រើពាក្យអសុរស។")
@@ -220,7 +224,7 @@ async def send_feed(u, title, url, n=5):
         await u.message.reply_text("មិនអាចទាញព័ត៌មានបានទេ 😢")
 
 
-KH_FEEDS = [("CEN", "https://cen.com.kh/feed"),
+KH_FEEDS = [("Nokor Wat News", "https://nokorwatnews.com/feed"),
             ("Khmer Breaking News", "https://kbn.news/feed")]
 
 
@@ -265,7 +269,10 @@ SPORT_LEAGUES = [("🏴 Premier League", "eng.1"), ("🇪🇸 La Liga", "esp.1")
 
 
 LEAGUE_LABELS = {"eng.1": "🏴 Premier League", "esp.1": "🇪🇸 La Liga", "ita.1": "🇮🇹 Serie A",
-                 "ger.1": "🇩🇪 Bundesliga", "fra.1": "🇫🇷 Ligue 1", "uefa.champions": "🏆 Champions League"}
+                 "ger.1": "🇩🇪 Bundesliga", "fra.1": "🇫🇷 Ligue 1", "uefa.champions": "🏆 Champions League",
+                 "uefa.europa": "🇪🇺 Europa League", "ned.1": "🇳🇱 Eredivisie", "por.1": "🇵🇹 Primeira Liga",
+                 "usa.1": "🇺🇸 MLS", "sau.1": "🇸🇦 Saudi Pro League", "afc.champions": "🌏 AFC Champions League",
+                 "tha.1": "🇹🇭 Thai League 1", "vnm.1": "🇻🇳 V.League 1"}
 
 
 async def upcoming_matches(days):
@@ -275,7 +282,8 @@ async def upcoming_matches(days):
     for slug, label in LEAGUE_LABELS.items():
         try:
             d = await get_json(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard", dates=rng)
-        except Exception:
+        except Exception as e:
+            print(f"[sport] {slug} failed: {e!r}")
             continue
         for ev in d.get("events", []):
             try:
@@ -283,7 +291,8 @@ async def upcoming_matches(days):
                 a = comp["competitors"][0]["team"]["displayName"]
                 b = comp["competitors"][1]["team"]["displayName"]
                 t = dt.datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(TZ)
-            except Exception:
+            except Exception as e:
+                print(f"[sport] parse {slug}: {e!r}")
                 continue
             if t >= now - dt.timedelta(hours=2):
                 rows.append((t, label, a, b))
@@ -1373,19 +1382,40 @@ async def forex_cmd(u, c):
     await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
 
 
-async def _delete_job(ctx: ContextTypes.DEFAULT_TYPE):
-    try:
-        await ctx.bot.delete_message(ctx.job.chat_id, ctx.job.data)
-        print(f"[autodel] deleted {ctx.job.data} in {ctx.job.chat_id}")
-    except Exception as e:
-        print(f"[autodel] FAILED {ctx.job.data} in {ctx.job.chat_id}: {e!r}")
+def queue_delete(chat_id, msg_id, seconds):
+    DATA.setdefault("pending_del", []).append([int(chat_id), int(msg_id), time.time() + seconds, 0])
+    save()
+
+
+async def sweep_deletes(ctx: ContextTypes.DEFAULT_TYPE):
+    now = time.time()
+    q = DATA.get("pending_del", [])
+    due = [x for x in q if x[2] <= now]
+    if not due:
+        return
+    keep = [x for x in q if x[2] > now]
+    for item in due:
+        chat_id, msg_id, _, tries = (list(item) + [0])[:4]
+        try:
+            await ctx.bot.delete_message(chat_id, msg_id)
+            print(f"[autodel] deleted {msg_id} in {chat_id}")
+        except Exception as e:
+            low = str(e).lower()
+            if "not found" in low or "can't be deleted" in low:
+                print(f"[autodel] already gone {msg_id} in {chat_id}: {e!r}")
+            elif tries < 10:
+                print(f"[autodel] retry {msg_id} in {chat_id} ({tries + 1}): {e!r}")
+                keep.append([chat_id, msg_id, now + 60, tries + 1])
+            else:
+                print(f"[autodel] GIVE UP {msg_id} in {chat_id}: {e!r}")
+    DATA["pending_del"] = keep
+    save()
 
 
 async def schedule_delete(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    """គ្រប់សារក្នុងក្រុម (សមាជិក និង bot) នឹងត្រូវលុបបន្ទាប់ពី AUTO_DELETE_SECONDS"""
+    """សារសមាជិកក្នុងក្រុម លុបបន្ទាប់ពី 24 ម៉ោង"""
     if u.effective_message and u.effective_chat.type in ("group", "supergroup"):
-        c.job_queue.run_once(_delete_job, AUTO_DELETE_SECONDS, chat_id=u.effective_chat.id,
-                             data=u.effective_message.message_id)
+        queue_delete(u.effective_chat.id, u.effective_message.message_id, MEMBER_DELETE_SECONDS)
 
 
 async def _address(lat, lon, lang):
@@ -1426,12 +1456,13 @@ async def checkdel(u, c):
         return await u.message.reply_text("ពាក្យបញ្ជានេះប្រើក្នុងក្រុមប៉ុណ្ណោះ")
     me = await c.bot.get_chat_member(chat.id, c.bot.id)
     can = getattr(me, "can_delete_messages", False)
-    pending = len([j for j in c.job_queue.jobs() if j.callback is _delete_job])
+    pending = len(DATA.get("pending_del", []))
     lines = ["🔍 ការពិនិត្យលុបស្វ័យប្រវត្តិ",
              f"• ស្ថានភាព bot: {me.status}",
              f"• សិទ្ធិលុបសារ: {'✅ មាន' if can or me.status == 'creator' else '❌ គ្មាន (ត្រូវបើកជា Admin)'}",
              f"• សារកំពុងរង់ចាំលុប: {pending}",
-             f"• ពេលលុប: {AUTO_DELETE_SECONDS // 3600} ម៉ោង",
+             f"• សារ bot លុបបន្ទាប់ពី {BOT_DELETE_SECONDS // 3600} ម៉ោង",
+             f"• សារសមាជិកលុបបន្ទាប់ពី {MEMBER_DELETE_SECONDS // 3600} ម៉ោង",
              "", "⚠️ បើ Railway Restart សារដែលកំពុងរង់ចាំនឹងមិនត្រូវលុប"]
     await u.message.reply_text("\n".join(lines))
 
@@ -1629,23 +1660,15 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 # ---------------------------------------------------------------- auto delete
 class AutoDeleteBot(ExtBot):
-    """គ្រប់សារដែល bot ផ្ញើ នឹងត្រូវលុបបន្ទាប់ពី AUTO_DELETE_SECONDS"""
+    """សារ bot ក្នុងក្រុម លុបបន្ទាប់ពី 5 ម៉ោង"""
 
     async def _post(self, endpoint, data=None, *args, **kwargs):
         result = await super()._post(endpoint, data, *args, **kwargs)
         if endpoint.startswith("send") and endpoint not in NO_DELETE and isinstance(result, dict):
-            chat_id = result.get("chat", {}).get("id")
-            msg_id = result.get("message_id")
-            if chat_id and msg_id:
-                asyncio.create_task(self._delete_later(chat_id, msg_id))
+            chat = result.get("chat", {})
+            if chat.get("type") in ("group", "supergroup") and result.get("message_id"):
+                queue_delete(chat["id"], result["message_id"], BOT_DELETE_SECONDS)
         return result
-
-    async def _delete_later(self, chat_id, msg_id):
-        await asyncio.sleep(AUTO_DELETE_SECONDS)
-        try:
-            await self.delete_message(chat_id=chat_id, message_id=msg_id)
-        except Exception:
-            pass
 
 
 # ---------------------------------------------------------------- main
@@ -1681,6 +1704,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, schedule_delete), group=1)
     app.job_queue.run_daily(daily_job, dt.time(7, 0, tzinfo=TZ))
+    app.job_queue.run_repeating(sweep_deletes, interval=30, first=15)
     print("Koval bot is running...")
     app.run_polling()
 
