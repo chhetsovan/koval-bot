@@ -5,6 +5,7 @@ Run:      BOT_TOKEN=xxxx python koval_bot.py
 Optional: ANTHROPIC_API_KEY=xxxx  (សម្រាប់ /ask, /summary និងជជែកឆ្លាតវៃ)
 """
 import asyncio
+import itertools
 import time
 import ast
 import csv
@@ -19,12 +20,14 @@ import xml.etree.ElementTree as ET
 from urllib.parse import quote as url_quote
 from zoneinfo import ZoneInfo
 
+import html
 import httpx
 from telegram import ChatPermissions, Update
 from telegram.ext import (Application, CommandHandler, ContextTypes, Defaults,
                           ExtBot, MessageHandler, filters)
 
 BOT_DELETE_SECONDS = 5 * 60 * 60        # សារ bot លុបបន្ទាប់ពី 5 ម៉ោង
+INACTIVE_DAYS = 15  # សមាជិកមិនមានសកម្មភាពលើសនេះ នឹងត្រូវ Ban
 MEMBER_DELETE_SECONDS = 24 * 60 * 60  # សារសមាជិកក្នុងក្រុម លុបបន្ទាប់ពី 24 ម៉ោង
 NO_DELETE = {"sendPoll"}   # មិនលុប poll ព្រោះលុបហើយ vote ក៏បាត់
 
@@ -126,20 +129,6 @@ RIDDLES = [("អ្វីដែលដើរមិនមានជើង ហើយ
            ("អ្វីដែលកាន់តែយកចេញកាន់តែធំ?", "រណ្តៅ"),
            ("អ្វីដែលមានមាត់តែមិនញ៉ាំ មានគ្រែតែមិនដេក?", "ទន្លេ"),
            ("អ្វីដែលមានមួយក្បាលពីរភ្នែក?", "ម្ជុល")]
-QUOTES = ["ជោគជ័យចាប់ផ្តើមពីជំហានតូចមួយ 🚶", "កុំបោះបង់ ព្រោះថ្ងៃស្អែកអាចជាថ្ងៃដ៏ល្អ ☀️",
-          "ការខិតខំជាមេរៀនល្អជាងគេ 💪", "អ្នកដែលរៀនមិនដែលចាញ់ 📚",
-          "ធ្លាក់ប្រាំពីរដង ក្រោកប្រាំបីដង 🔥"]
-ROASTS = ["{n} ងងុយដេកជាងឆ្មាទៀត 😹", "{n} ឆាត់ម៉ោងលឿនជាង Wi-Fi ទៀត 🤭",
-          "{n} ចូលចិត្តសន្យា ប៉ុន្តែយឺតជាងអណ្តើក 🐢"]
-COMPLIMENTS = ["{n} ជាមនុស្សដ៏អស្ចារ្យ! 🌟", "{n} ញញឹមស្រស់ណាស់ 😊",
-               "{n} ជាអ្នកដែលធ្វើឱ្យក្រុមកាន់តែសប្បាយ 🎉", "{n} ឆ្លាតខ្លាំងណាស់ 🧠"]
-TRUTHS = ["អ្វីដែលអ្នកខ្មាសជាងគេ?", "មនុស្សដំបូងដែលអ្នកស្រលាញ់ជានរណា?",
-          "កុហកធំបំផុតដែលអ្នកធ្លាប់និយាយ?", "ចំណូលចិត្តសម្ងាត់របស់អ្នកគឺអ្វី?"]
-DARES = ["ផ្ញើសារសំឡេងច្រៀងចម្រៀង ១ ឃ្លា 🎤", "ដូរ Profile ជារូបកំប្លែង ១ ម៉ោង 🤡",
-         "សរសើរមនុស្សម្នាក់ក្នុងក្រុម ៣ ឃ្លា 💬", "ផ្ញើ Sticker ដែលអ្នកចូលចិត្តបំផុត 😆"]
-WOULDYOU = ["ជ្រើសរើស៖ មានលុយច្រើនតែគ្មានមិត្ត 💰 ឬ មានមិត្តច្រើនតែគ្មានលុយ 👫?",
-            "ជ្រើសរើស៖ ហោះបាន ✈️ ឬ មើលមិនឃើញខ្លួន 👻?",
-            "ជ្រើសរើស៖ ញ៉ាំតែមីមួយជីវិត 🍜 ឬ ញ៉ាំតែបាយមួយជីវិត 🍚?"]
 FACTS = ["ទឹកឃ្មុំមិនដែលខូចទេ 🍯", "ត្រីមឹកមាន ៣ បេះដូង 🐙",
          "ប្រាសាទអង្គរវត្តជាសំណង់សាសនាធំបំផុតលើពិភពលោក 🛕",
          "ផ្កាយ Venus វិលបញ្ច្រាសទិសនឹងភពភាគច្រើន 🪐"]
@@ -160,17 +149,152 @@ HOLIDAYS_KH = {"01-01": "ទិវាចូលឆ្នាំសកល", "01-07"
                "11-09": "ទិវាបុណ្យឯករាជ្យជាតិ", "12-10": "ទិវាសិទ្ធិមនុស្ស"}
 
 
+# ---------------------------------------------------------------- generated game content (100+ each)
+TRUTH_ITEMS = ["លាក់ការពិតពីមិត្តភក្តិ", "ហៅមិត្តដោយឈ្មោះក្រៅ", "ភ្លេចនាទីសំខាន់ៗ", "ខ្ចីលុយមិនបានសង",
+               "ទៅដល់ហាងដោយមិនមានលុយ", "ដើរចូលថ្នាក់ខុស", "ហៅឈ្មោះមនុស្សខុស", "ចាំក្តីសុបិនចម្លែក",
+               "ញ៉ាំអាហារចម្លែកមួយ", "ជឿរឿងកំប្លែងដោយមិនដឹង"]
+TRUTH_FRAMES = ["តើអ្នកធ្លាប់{x}ទេ?", "អ្វីជារឿងដែលអ្នក{x} ហើយមិនដែលប្រាប់នរណា?",
+                "ពេលណាដែលអ្នក{x} ហើយខ្មាស់ខ្លាំងបំផុត?", "បើអ្នកអាច{x}ម្តង តើអ្នកនឹងធ្វើនៅឯណា?",
+                "តើអ្នកធ្លាប់{x}ដោយមិនមានអ្នកដឹងទេឬ?", "ពេលណាដែលអ្នក{x} ហើយបានរៀនមេរៀនសំខាន់?",
+                "តើអ្នកធ្លាប់{x}ពេលកំពុងប្រញាប់បំផុតទេ?", "ប្រសិនបើអ្នកអាច{x}ដោយគ្មានផលវិបាក តើអ្នកនឹងធ្វើទេ?",
+                "តើអ្នកធ្លាប់{x}ហើយគិតថាខ្លួនឯងឆ្លាតទេ?", "អ្នកធ្លាប់{x}ជាមួយនរណាម្នាក់ក្នុងក្រុមនេះទេ?"]
+TRUTHS = [f.format(x=x) for f in TRUTH_FRAMES for x in TRUTH_ITEMS]
+
+DARE_ACTIONS = ["ផ្ញើសារសំឡេងច្រៀង", "ថតវីដេអូរាំ", "សរសេរកំណាព្យខ្លី", "និយាយជាភាសាចម្លែក",
+                "ធ្វើម្ហូបមួយមុខ", "ដាក់រូបកំប្លែងជា Profile", "សរសើរមនុស្សម្នាក់", "ហៅទូរស័ព្ទសួរសុខទុក្ខមិត្ត",
+                "ដើរដោយជើងម្ខាង", "ផ្ញើ Sticker ប្លែកបំផុត", "ធ្វើម៉ាស្ការមុខ", "និយាយរឿងកំប្លែង ១ ឃ្លា"]
+DARE_OBJECTS = ["ក្នុង ១ នាទី", "ជាមួយមិត្តម្នាក់", "នៅក្នុងក្រុម", "ដោយសំឡេងខ្ពស់", "ដោយភ្នែកបិទ",
+                "ក្នុងរយៈពេល ៣០ វិនាទី", "ដោយមិនញញឹម", "ជាមួយស្តាប់ចង្វាក់", "ដោយសម្លេងបុរាណ", "ដោយស្ងាត់ៗ"]
+DARES = [f"{a} {o}" for a in DARE_ACTIONS for o in DARE_OBJECTS]
+
+ROAST_TRAITS = ["ងងុយដេកជាងឆ្មា", "ឆាតលឿនជាង Wi-Fi", "យឺតជាងអណ្តើក", "ចូលចិត្តសន្យាច្រើន",
+                "ហូបច្រើនជាងគេ", "ញញឹមបានពេញមួយថ្ងៃ", "ចាប់ផ្តើមធ្វើការនៅម៉ោងចុងក្រោយ",
+                "ចូលចិត្តលេងហ្គេមពេលយប់", "ភ្លេចលុយខ្ចីរបស់អ្នកដទៃ", "និយាយច្រើនជាងឮ"]
+ROAST_CLOSE = ["😹", "🤭", "🐢", "😜", "🙃", "🤣", "😎", "🫠", "🥴", "🤪"]
+ROASTS = [f"{{n}} {t} {e}" for t in ROAST_TRAITS for e in ROAST_CLOSE]
+
+PRAISE_TRAITS = ["ជាមនុស្សដ៏អស្ចារ្យ", "ញញឹមស្រស់ណាស់", "ធ្វើឱ្យក្រុមសប្បាយ", "ឆ្លាតខ្លាំងណាស់",
+                 "ចិត្តល្អណាស់", "ខិតខំល្អជានិច្ច", "ស្មោះត្រង់ជានិច្ច", "មានទឹកចិត្តល្អ",
+                 "ពូកែសម្របខ្លួន", "មានទេពកោសល្យ"]
+PRAISE_CLOSE = ["🌟", "😊", "🎉", "🧠", "💖", "💪", "🌸", "🙌", "✨", "🥰"]
+COMPLIMENTS = [f"{{n}} {t} {e}" for t in PRAISE_TRAITS for e in PRAISE_CLOSE]
+
+QUOTE_VALUES = ["សេចក្តីស្មោះត្រង់", "ការខិតខំ", "ការអត់ធ្មត់", "ក្តីសង្ឃឹម", "ចិត្តមេត្តា",
+                "ការសិក្សា", "ភាពក្លាហាន", "ការដឹងគុណ", "សន្តិភាព", "ភាពរីករាយ"]
+QUOTE_FRAMES = ["{v} គឺជាកម្លាំងនៃជីវិត 💪", "ចូររក្សា{v}ជានិច្ច 🌟", "{v}នាំអ្នកទៅកាន់ជោគជ័យ 🚀",
+                "អ្នកមិនអាចខ្វះ{v}បានទេ 🌸", "រាល់ថ្ងៃគឺជាថ្ងៃថ្មីសម្រាប់{v} ☀️",
+                "{v}ធ្វើឱ្យជីវិតមានន័យ ❤️", "ចូរដាក់{v}ជាមុនគេ 🙏", "ជីវិតល្អចាប់ផ្តើមដោយ{v} 🌈",
+                "ចូរអរគុណសម្រាប់{v} 🍀", "{v}ជាមិត្តដ៏ល្អបំផុតរបស់អ្នក ✨"]
+QUOTES = [f.format(v=v) for f in QUOTE_FRAMES for v in QUOTE_VALUES]
+
+WOULDYOU_OPTIONS = ["មានលុយច្រើនតែគ្មានមិត្ត 💰", "មានមិត្តច្រើនតែគ្មានលុយ 👫", "ហោះបាន ✈️",
+                    "មើលមិនឃើញខ្លួនឯង 👻", "ញ៉ាំតែមីមួយជីវិត 🍜", "ញ៉ាំតែបាយមួយជីវិត 🍚",
+                    "ដឹងអនាគតមុនគេ 🔮", "ចងចាំអ្វីៗគ្រប់យ៉ាង 🧠", "រស់នៅសម័យបុរាណ 🏯",
+                    "រស់នៅអនាគតឆ្ងាយ 🚀", "មានសត្វចិញ្ចឹមចេះនិយាយ 🦜", "និយាយភាសាសត្វគ្រប់ប្រភេទ 🐾",
+                    "មានពេលដេកពីរដងក្នុងមួយថ្ងៃ 😴", "មិនដែលងងុយសោះ ⚡", "មានពេលវេលាបន្ថែមមួយថ្ងៃ ⏳"]
+WOULDYOU = [f"ជ្រើសរើស៖ {a} 🆚 {b}?" for a, b in itertools.combinations(WOULDYOU_OPTIONS, 2)]
+
+
 # ---------------------------------------------------------------- [1] chat fun
 async def hello(u, c):
     await u.message.reply_text(f"សួស្តី {u.effective_user.first_name}! 👋 ខ្ញុំគឺ Koval សូមស្វាគមន៍ 🎉")
 
 
+def combo(a, b, sep=" "):
+    return random.choice(a) + sep + random.choice(b)
+
+
+ROAST_WHO = ["{n}", "{n} ហ្នឹង", "{n}អើយ"]
+ROAST_TRAIT = ["ងងុយដេក", "ឆាតលឿន", "ចូលចិត្តសន្យា", "ភ្លេចរាល់ថ្ងៃ", "ដើរយឺត", "ហត់ពេលដើរ",
+               "ខ្លាចកន្លែងងងឹត", "ចូលចិត្តនិយាយច្រើន", "ញ៉ាំច្រើនជាងគេ", "ចូលចិត្តកុហក", "ខ្មាស់ពេលច្រៀង",
+               "ដេកយឺតជាងគេ", "ញញឹមច្រើនពេក", "ចូលចិត្តលេងហ្គេម", "ខ្ជិលលាងចាន", "ចាំរឿងអ្នកដទៃល្អ"]
+ROAST_TAIL = ["ជាងឆ្មា 😹", "ជាង Wi-Fi 🤭", "ជាងអណ្តើក 🐢", "ជាងកង់ចាស់ 🚲", "ជាងសត្វឃ្មុំ 🐝",
+              "ជាងគ្រូដែលមានពិន្ទុទាប 📚", "ជាងកុំព្យូទ័រចាស់ 💻", "ជាងភ្លៀងរដូវវស្សា 🌧"]
+
+COMP_WHO = ["{n}", "{n} អើយ", "លោក/អ្នក {n}"]
+COMP_TRAIT = ["ជាមនុស្សដ៏អស្ចារ្យ", "ញញឹមស្រស់ណាស់", "ធ្វើឱ្យក្រុមសប្បាយ", "ឆ្លាតខ្លាំងណាស់",
+              "មានចិត្តល្អ", "ខិតខំមិនចេះនឿយ", "ជាមិត្តដ៏ល្អ", "មានស្នាមញញឹមជួយអ្នកដទៃ",
+              "ពូកែពន្យល់ឱ្យងាយយល់", "ចេះស្តាប់អ្នកដទៃ", "មានភាពច្នៃប្រឌិតខ្ពស់", "ទុកចិត្តបានគ្រប់ពេល"]
+COMP_TAIL = ["🌟", "😊", "🎉", "🧠", "💪", "❤️", "🙏", "✨"]
+
+TRUTH_Q = ["អ្វីដែលអ្នកខ្មាសជាងគេ?", "មនុស្សដំបូងដែលអ្នកស្រលាញ់ជានរណា?", "កុហកធំបំផុតដែលអ្នកធ្លាប់និយាយ?",
+           "ចំណូលចិត្តសម្ងាត់របស់អ្នកគឺអ្វី?", "ក្តីស្មានដែលអ្នកមិនដែលប្រាប់អ្នកណា?",
+           "ការខ្លាចធំបំផុតរបស់អ្នកគឺអ្វី?", "អ្វីជារឿងល្អបំផុតដែលបានកើតឡើងនឹងអ្នកឆ្នាំនេះ?",
+           "បើមានពេលមួយថ្ងៃ អ្នកនឹងធ្វើអ្វី?", "អ្វីដែលអ្នកចង់ផ្លាស់ប្តូរនៅក្នុងខ្លួនអ្នក?",
+           "ម្ហូបមួយណាដែលអ្នកមិនចង់ញ៉ាំជាដាច់ខាត?", "បទចម្រៀងណាដែលអ្នកច្រៀងម្នាក់ឯង?",
+           "អ្វីជាសុបិនដែលអ្នកចង់ឱ្យក្លាយជាការពិត?", "ទីកន្លែងណាដែលអ្នកចង់ទៅបំផុត?",
+           "អ្វីដែលអ្នកធ្លាប់ខឹងបំផុត?", "ជំនាញណាដែលអ្នកចង់រៀនបន្ទាប់?",
+           "អ្នកធ្លាប់ភ័យខ្លាចអ្វីនៅវ័យកុមារ?"]
+TRUTH_FRAME = ["{q}", "សួរ៖ {q}", "សំណួរ Truth: {q}"]
+
+DARE_ACT = ["ផ្ញើសារសំឡេងច្រៀងចម្រៀង ១ ឃ្លា", "ដូរ Profile ជារូបកំប្លែង ១ ម៉ោង",
+            "សរសើរមនុស្សម្នាក់ក្នុងក្រុម ៣ ឃ្លា", "ផ្ញើ Sticker ដែលចូលចិត្តបំផុត",
+            "និយាយពាក្យ ១ ម៉ាត់ដោយសំឡេងសត្វ", "ផ្ញើរូបមុខកំប្លែងរបស់អ្នក",
+            "សរសេរកំណាព្យខ្លី ២ ឃ្លាអំពីក្រុមនេះ", "ផ្ញើរូបអាហារដែលអ្នកញ៉ាំថ្ងៃនេះ",
+            "និយាយសារជាភាសាអង់គ្លេស ១ ឃ្លា", "បង្ហាញពីអ្វីដែលអ្នកកំពុងធ្វើឥឡូវ", "ផ្ញើរូបកន្លែងដែលអ្នកនៅ",
+            "ច្រៀងបន្ទាត់ទីមួយនៃបទដែលចូលចិត្ត", "សរសេរបញ្ជីអ្វី ៣ យ៉ាងដែលអ្នកមាននៅហោប៉ៅ",
+            "ឈរមួយជើងរយៈ ១ នាទី ហើយថតរូប", "ផ្ញើពាក្យស្វាគមន៍សម្រាប់សមាជិកថ្មីម្នាក់"]
+DARE_TARGET = ["ក្នុងម៉ោងមួយ", "ឱ្យអ្នកក្រុមទាយ", "បន្ទាប់ពីញ៉ាំ", "ជាមួយស្នាមញញឹម", "ដោយមិនបាត់ចិត្ត",
+               "ឱ្យគ្រប់គ្នាឃើញ", "ដោយស្ងប់", "ឱ្យបានលឿន"]
+
+WOULD_OPT = ["មានលុយច្រើនតែគ្មានមិត្ត 💰", "មានមិត្តច្រើនតែគ្មានលុយ 👫", "ហោះបាន ✈️", "មើលមិនឃើញខ្លួន 👻",
+             "ញ៉ាំតែមីមួយជីវិត 🍜", "ញ៉ាំតែបាយមួយជីវិត 🍚", "ដើរលឿនជាងគេ 🏃", "ហាត់ច្រៀងជាអ្នកល្បី 🎤",
+             "ដឹងអនាគតបាន 🔮", "អានចិត្តគេបាន 🧠", "មានពេលមួយថ្ងៃបន្ថែម ⏰", "ហែលទឹកបានគ្រប់ទីកន្លែង 🌊",
+             "ដើរលើទឹកបាន 🌊", "ងាកក្រោយចេញបានពេលលេង 🕹", "ទៅជាសត្វមួយ 🐯", "មានសម្លេងពិរោះជាងគេ 🎶",
+             "ហ្គីតាចេះលេងទាំងអស់ 🎸", "ញ៉ាំបានគ្រប់ម្ហូបដោយមិនធាត់ 🍱", "ដេកមិនបានមួយយប់ 😴",
+             "ចាំទាំងអស់ 📖", "បំភ្លេចទាំងអស់ 🌫", "បានសម្រាកជារៀងរាល់ថ្ងៃ 🛌", "មានឡានហោះបាន 🚗",
+             "ធ្វើការឱ្យតែ ១ ម៉ោងក្នុងមួយថ្ងៃ ⏳", "លេងល្បែងគ្រប់ថ្ងៃ 🎮", "ញ៉ាំកាហ្វេ ៣ កែវក្នុងមួយថ្ងៃ ☕"]
+
+QUOTE_START = ["ជោគជ័យចាប់ផ្តើមពីជំហានតូចមួយ", "កុំបោះបង់ ព្រោះថ្ងៃស្អែកអាចជាថ្ងៃដ៏ល្អ",
+               "ការខិតខំជាមេរៀនល្អជាងគេ", "អ្នកដែលរៀនមិនដែលចាញ់", "ភាពស្ងប់ស្ងាត់ផ្តល់កម្លាំងដល់ចិត្ត",
+               "ការស្តាប់ល្អជាងការនិយាយច្រើន", "ចិត្តល្អនាំមកនូវសុភមង្គល", "ការកក់ក្តៅចំពោះអ្នកដទៃផ្តល់ផលល្អវិញ", "ថ្ងៃនេះជាឱកាសថ្មី", "ការសម្រេចចិត្តល្អចាប់ផ្តើមពីខ្លួនឯង"]
+QUOTE_END = ["ចូរប្រើពេលនេះឱ្យបានល្អ ⏳", "ហើយចងចាំថាអ្នកអាចធ្វើបាន 💪", "ហើយកុំភ្លេចញញឹម 😊",
+             "ហើយរក្សាក្តីសង្ឃឹម ☀️", "ហើយផ្តល់ឱកាសឱ្យខ្លួនឯង 🌱", "ហើយដើរទៅមុខដោយទំនុកចិត្ត 🚶",
+             "ហើយស្រឡាញ់ខ្លួនឯងដូចគ្រួសារ ❤️", "ហើយធ្វើថ្ងៃនេះឱ្យល្អ 🌸", "ហើយជឿលើខ្លួនឯង 🌟",
+             "ហើយខិតខំឱ្យបានរាល់ថ្ងៃ 🔥"]
+
+
+def roast_text(n):
+    return f"{random.choice(ROAST_WHO).format(n=n)} {random.choice(ROAST_TRAIT)} {random.choice(ROAST_TAIL)}"
+
+
+def compliment_text(n):
+    return f"{random.choice(COMP_WHO).format(n=n)} {random.choice(COMP_TRAIT)} {random.choice(COMP_TAIL)}"
+
+
+def truth_text():
+    return random.choice(TRUTH_FRAME).format(q=random.choice(TRUTH_Q))
+
+
+def dare_text():
+    return f"{random.choice(DARE_ACT)} {random.choice(DARE_TARGET)} 🎯"
+
+
+def would_text():
+    a, b = random.sample(WOULD_OPT, 2)
+    return f"ជ្រើសរើស៖ {a} ឬ {b}?"
+
+
+def quote_text():
+    return f"{random.choice(QUOTE_START)} {random.choice(QUOTE_END)}"
+
+
 async def joke(u, c): await u.message.reply_text(random.choice(JOKES))
-async def quote(u, c): await u.message.reply_text(random.choice(QUOTES))
+async def quote(u, c):
+    await u.message.reply_text("💬 " + quote_text())
+
+
 async def fact(u, c): await u.message.reply_text("💡 " + random.choice(FACTS))
-async def truth(u, c): await u.message.reply_text("🫣 Truth: " + random.choice(TRUTHS))
-async def dare(u, c): await u.message.reply_text("😈 Dare: " + random.choice(DARES))
-async def wouldyou(u, c): await u.message.reply_text("🤔 " + random.choice(WOULDYOU))
+async def truth(u, c):
+    await u.message.reply_text("🫣 Truth: " + truth_text())
+
+
+async def dare(u, c):
+    await u.message.reply_text("😈 Dare: " + dare_text())
+
+
+async def wouldyou(u, c):
+    await u.message.reply_text("🤔 " + would_text())
 
 
 def target_name(u):
@@ -178,8 +302,12 @@ def target_name(u):
     return (r.from_user.first_name if r else u.effective_user.first_name)
 
 
-async def roast(u, c): await u.message.reply_text(random.choice(ROASTS).format(n=target_name(u)))
-async def compliment(u, c): await u.message.reply_text(random.choice(COMPLIMENTS).format(n=target_name(u)))
+async def roast(u, c):
+    await u.message.reply_text(roast_text(target_name(u)))
+
+
+async def compliment(u, c):
+    await u.message.reply_text(compliment_text(target_name(u)))
 
 
 ANSWER_SECONDS = 120  # អស់ពេលហើយបង្ហាញចម្លើយ
@@ -214,6 +342,50 @@ async def riddle(u, c):
 
 
 # ---------------------------------------------------------------- [2] daily info
+def clean_desc(raw):
+    t = html.unescape(re.sub(r"<[^>]+>", " ", raw or ""))
+    return " ".join(t.split())[:300]
+
+
+async def rss_full(url, n=4):
+    root = ET.fromstring(await get_text(url))
+    out = []
+    for i in root.findall(".//item")[:n]:
+        out.append((i.findtext("title", "").strip(), clean_desc(i.findtext("description", ""))))
+    return out
+
+
+async def digest_lines(url, n=4):
+    items = await rss_full(url, n)
+    titles = await asyncio.gather(*[to_km(t) for t, _ in items])
+    descs = await asyncio.gather(*[to_km(d) if d else asyncio.sleep(0, result="") for _, d in items])
+    body = []
+    for tk, dk in zip(titles, descs):
+        body.append(f"• {tk}")
+        if dk:
+            body.append(f"  {dk}")
+    return body
+
+
+async def digest_block(title, url, n=4):
+    try:
+        body = await digest_lines(url, n)
+        if AI_KEY and body:
+            items = await rss_full(url, n)
+            summ = await ai("សង្ខេបព័ត៌មានទាំងនេះជាភាសាខ្មែរ ឱ្យលម្អិតតាមចំណុច មិនដាក់តំណ:\n" +
+                            "\n".join(f"{t}: {d}" for t, d in items), system=SYSTEM)
+            if summ:
+                return [title, "", summ]
+        return [title, ""] + body
+    except Exception as e:
+        print(f"[digest] {url}: {e!r}")
+        return [title, "", "មិនអាចទាញព័ត៌មានបានទេ 😢"]
+
+
+def fit(text, limit=3900):
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
 async def send_feed(u, title, url, n=5):
     try:
         items = await rss(url, n)
@@ -236,94 +408,66 @@ async def to_km(text):
         return text
 
 
-async def news(u, c):
-    lines = ["📰 ព័ត៌មានថ្ងៃនេះ", "", "🇰🇭 ព័ត៌មានខ្មែរ"]
-    for name, url in KH_FEEDS:
+async def feed_items(url, n=5):
+    root = ET.fromstring(await get_text(url))
+    out = []
+    for it in root.findall(".//item")[:n]:
+        title = (it.findtext("title", "") or "").strip()
+        desc = html.unescape(re.sub(r"<[^>]+>", "", it.findtext("description", "") or "")).strip()
+        out.append((title, desc[:300]))
+    return out
+
+
+async def digest(urls, n=5):
+    items = []
+    for url in urls:
         try:
-            items = await rss(url, 3)
-            lines.append(f"\n{name}:")
-            lines += [f"• {t}\n{l}" for t, l in items]
-        except Exception:
-            lines.append(f"\n{name}: មិនអាចទាញបាន")
-    try:
-        items = await rss("https://feeds.bbci.co.uk/news/world/rss.xml", 3)
-        lines.append("\n🌍 ព័ត៌មានអន្តរជាតិ (សង្ខេប)")
-        summary = None
-        if AI_KEY:
-            summary = await ai("សង្ខេបព័ត៌មានអន្តរជាតិទាំងនេះជាភាសាខ្មែរ ៣ ចំណុចខ្លីៗ (មិនដាក់តំណ):\n"
-                               + "\n".join(t for t, _ in items))
-        if summary:
-            lines.append(summary)
-        else:
-            titles = await asyncio.gather(*[to_km(t) for t, _ in items])
-            lines += [f"• {tt}" for tt in titles]
-    except Exception:
-        pass
-    await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
+            items += await feed_items(url, n)
+        except Exception as e:
+            print(f"[digest] {url} failed: {e!r}")
+    if not items:
+        return "មិនអាចទាញព័ត៌មានបានទេ 😢"
+    if AI_KEY:
+        prompt = ("សង្ខេបព័ត៌មានទាំងនេះជាភាសាខ្មែរ ជាចំណុចលម្អិត ៥ ចំណុច ពន្យល់ឱ្យច្បាស់ "
+                  "(មិនដាក់តំណ ឬ URL):\n" + "\n".join(f"- {t}. {d}" for t, d in items[:12]))
+        r = await ai(prompt)
+        if r:
+            return r
+    titles = await asyncio.gather(*[to_km(t) for t, _ in items[:8]])
+    descs = await asyncio.gather(*[to_km(d) if d else asyncio.sleep(0, result="") for _, d in items[:8]])
+    out = []
+    for tt, dd in zip(titles, descs):
+        out.append(f"• {tt}" + (f"\n  {dd}" if dd else ""))
+    return "\n".join(out)[:3800]
 
 
-async def tech(u, c): await send_feed(u, "💻 បច្ចេកវិទ្យា", "https://feeds.bbci.co.uk/news/technology/rss.xml")
+async def news(u, c):
+    kh = await digest([url for _, url in KH_FEEDS], 4)
+    world = await digest(["https://feeds.bbci.co.uk/news/world/rss.xml"], 5)
+    await u.message.reply_text(
+        "📰 ព័ត៌មានថ្ងៃនេះ (សង្ខេប)\n\n🇰🇭 ព័ត៌មានខ្មែរ\n" + kh[:1800]
+        + "\n\n🌍 ព័ត៌មានអន្តរជាតិ\n" + world[:1800])
+
+
+async def tech(u, c):
+    body = await digest(["https://feeds.bbci.co.uk/news/technology/rss.xml"], 6)
+    await u.message.reply_text("💻 ព័ត៌មានបច្ចេកវិទ្យា (សង្ខេប)\n\n" + body[:3900])
+
+
 SPORT_LEAGUES = [("🏴 Premier League", "eng.1"), ("🇪🇸 La Liga", "esp.1"),
                  ("🇮🇹 Serie A", "ita.1"), ("🇩🇪 Bundesliga", "ger.1"),
                  ("🇫🇷 Ligue 1", "fra.1"), ("🏆 Champions League", "uefa.champions")]
 
 
-LEAGUE_LABELS = {"eng.1": "🏴 Premier League", "esp.1": "🇪🇸 La Liga", "ita.1": "🇮🇹 Serie A",
-                 "ger.1": "🇩🇪 Bundesliga", "fra.1": "🇫🇷 Ligue 1", "uefa.champions": "🏆 Champions League",
-                 "uefa.europa": "🇪🇺 Europa League", "ned.1": "🇳🇱 Eredivisie", "por.1": "🇵🇹 Primeira Liga",
-                 "usa.1": "🇺🇸 MLS", "sau.1": "🇸🇦 Saudi Pro League", "afc.champions": "🌏 AFC Champions League",
-                 "tha.1": "🇹🇭 Thai League 1", "vnm.1": "🇻🇳 V.League 1"}
-
-
-async def upcoming_matches(days):
-    now = dt.datetime.now(TZ)
-    rng = f"{now:%Y%m%d}-{(now + dt.timedelta(days=days)):%Y%m%d}"
-    rows = []
-    for slug, label in LEAGUE_LABELS.items():
-        try:
-            d = await get_json(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/scoreboard", dates=rng)
-        except Exception as e:
-            print(f"[sport] {slug} failed: {e!r}")
-            continue
-        for ev in d.get("events", []):
-            try:
-                comp = ev["competitions"][0]
-                a = comp["competitors"][0]["team"]["displayName"]
-                b = comp["competitors"][1]["team"]["displayName"]
-                t = dt.datetime.fromisoformat(ev["date"].replace("Z", "+00:00")).astimezone(TZ)
-            except Exception as e:
-                print(f"[sport] parse {slug}: {e!r}")
-                continue
-            if t >= now - dt.timedelta(hours=2):
-                rows.append((t, label, a, b))
-    rows.sort(key=lambda x: x[0])
-    return rows[:20]
-
-
 async def sport(u, c):
-    raw = args_text(c)
-    days = min(max(int(raw), 1), 7) if raw.isdigit() else 3
-    rows = await upcoming_matches(days)
-    lines = [f"⚽ ការប្រកួតសំខាន់ៗ ({kh_num(days)} ថ្ងៃខាងមុខ)", ""]
-    if not rows:
-        lines.append("គ្មានការប្រកួតក្នុងរយៈពេលនេះទេ")
-    for t, label, a, b in rows:
-        lines.append(f"• ថ្ងៃ{KH_DAYS[t.weekday()]} ទី{kh_num(t.day)} ខែ{KH_MONTHS[t.month - 1]} "
-                     f"ម៉ោង {kh_num(t.strftime('%H:%M'))}")
-        lines.append(f"  {label}: {a} 🆚 {b}")
-    lines += ["", "📰 ព័ត៌មានកីឡាសង្ខេប"]
-    try:
-        items = await rss("https://feeds.bbci.co.uk/sport/rss.xml", 3)
-        titles = await asyncio.gather(*[to_km(t) for t, _ in items])
-        lines += [f"• {tt}" for tt in titles]
-    except Exception:
-        lines.append("មិនអាចទាញព័ត៌មានកីឡាបានទេ")
-    lines += ["", "🔗 ព័ត៌មានបន្ថែម និងលទ្ធផល:",
-              "Soccerway: https://www.soccerway.com/",
-              "Thscore: https://www.thscore.com/",
-              "NowGoal: https://www.nowgoal.com/",
-              "", "💡 វាយ /sport 7 ដើម្បីមើលការប្រកួត ៧ ថ្ងៃ"]
-    await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
+    body = await digest(["https://feeds.bbci.co.uk/sport/rss.xml"], 6)
+    await u.message.reply_text(
+        "⚽ ព័ត៌មានកីឡា (សង្ខេប)\n\n" + body[:3300]
+        + "\n\n🔗 ព័ត៌មានបន្ថែម និងលទ្ធផល:\n"
+          "Soccerway: https://www.soccerway.com/\n"
+          "Thscore: https://www.thscore.com/\n"
+          "NowGoal: https://www.nowgoal.com/",
+        disable_web_page_preview=True)
 
 
 WAIT_LOC = {}  # ពេលដែលបានស្នើទីតាំង
@@ -1412,10 +1556,40 @@ async def sweep_deletes(ctx: ContextTypes.DEFAULT_TYPE):
     save()
 
 
+async def inactive_sweep(ctx: ContextTypes.DEFAULT_TYPE):
+    """Ban សមាជិកដែលមិនមានសកម្មភាពលើស INACTIVE_DAYS ថ្ងៃ (មិនរួមបញ្ចូល admin)"""
+    limit = time.time() - INACTIVE_DAYS * 86400
+    changed = False
+    for chat_id, users in list(DATA.get("seen", {}).items()):
+        for uid, info in list(users.items()):
+            if info["t"] > limit:
+                continue
+            try:
+                m = await ctx.bot.get_chat_member(int(chat_id), int(uid))
+                if m.status in ("administrator", "creator", "left", "kicked"):
+                    users.pop(uid, None)
+                    changed = True
+                    continue
+                await ctx.bot.ban_chat_member(int(chat_id), int(uid))
+                print(f"[inactive] banned {info.get('name')} ({uid}) from {chat_id}")
+                users.pop(uid, None)
+                changed = True
+            except Exception as e:
+                print(f"[inactive] FAILED {uid} in {chat_id}: {e!r}")
+    if changed:
+        save()
+
+
 async def schedule_delete(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    """សារសមាជិកក្នុងក្រុម លុបបន្ទាប់ពី 24 ម៉ោង"""
-    if u.effective_message and u.effective_chat.type in ("group", "supergroup"):
-        queue_delete(u.effective_chat.id, u.effective_message.message_id, MEMBER_DELETE_SECONDS)
+    """សារសមាជិកក្នុងក្រុម លុបបន្ទាប់ពី 24 ម៉ោង និងកត់ត្រាសកម្មភាពចុងក្រោយ"""
+    msg, chat, user = u.effective_message, u.effective_chat, u.effective_user
+    if not msg or chat.type not in ("group", "supergroup"):
+        return
+    queue_delete(chat.id, msg.message_id, MEMBER_DELETE_SECONDS)
+    if user and not user.is_bot:
+        DATA.setdefault("seen", {}).setdefault(str(chat.id), {})[str(user.id)] = {
+            "t": time.time(), "name": user.first_name}
+        save()
 
 
 async def _address(lat, lon, lang):
@@ -1450,6 +1624,33 @@ async def chatid(u, c):
     await u.message.reply_text(f"🆔 Chat ID: {u.effective_chat.id}")
 
 
+async def testdaily_cmd(u, c):
+    """admin: ផ្ញើសារ ៧ ព្រឹកភ្លាមៗ ដើម្បីពិនិត្យថាការផ្ញើដំណើរការ"""
+    if not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
+    await c.bot.send_message(u.effective_chat.id, await build_daily(str(u.effective_chat.id)))
+
+
+async def activity_cmd(u, c):
+    """admin: ពិនិត្យសកម្មភាពសមាជិក និងស្ថានភាពការលុប"""
+    if not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
+    cid = str(u.effective_chat.id)
+    seen = DATA.get("seen", {}).get(cid, {})
+    now = time.time()
+    warn_days = INACTIVE_DAYS - 5
+    at_risk = sorted([(now - i["t"]) / 86400 for i in seen.values() if (now - i["t"]) / 86400 >= warn_days],
+                     reverse=True)
+    lines = ["📊 ការពិនិត្យសកម្មភាព",
+             f"• សមាជិកដែលបានតាមដាន: {len(seen)}",
+             f"• ច្បាប់ Ban: គ្មានសកម្មភាព {INACTIVE_DAYS} ថ្ងៃ",
+             f"• ជិតត្រូវ Ban (≥ {warn_days} ថ្ងៃ): {len(at_risk)}",
+             f"• សារកំពុងរង់ចាំលុប: {len(DATA.get('pending_del', []))}",
+             f"• ក្រុមចុះបញ្ជីសម្រាប់ ៧ ព្រឹក: {'✅' if cid in DATA.get('daily', {}) else '❌'}",
+             "", "⚠️ សមាជិកដែលមិនបានផ្ញើសារចាប់តាំងពីកំណែនេះ មិនទាន់ត្រូវបានតាមដាន"]
+    await u.message.reply_text("\n".join(lines))
+
+
 async def checkdel(u, c):
     chat = u.effective_chat
     if chat.type == "private":
@@ -1463,6 +1664,7 @@ async def checkdel(u, c):
              f"• សារកំពុងរង់ចាំលុប: {pending}",
              f"• សារ bot លុបបន្ទាប់ពី {BOT_DELETE_SECONDS // 3600} ម៉ោង",
              f"• សារសមាជិកលុបបន្ទាប់ពី {MEMBER_DELETE_SECONDS // 3600} ម៉ោង",
+             f"• Ban សមាជិកដែលអស់សកម្មភាព {INACTIVE_DAYS} ថ្ងៃ (ពិនិត្យម៉ោង 06:00)",
              "", "⚠️ បើ Railway Restart សារដែលកំពុងរង់ចាំនឹងមិនត្រូវលុប"]
     await u.message.reply_text("\n".join(lines))
 
@@ -1568,22 +1770,126 @@ def western_sign(m, d):
     return "កាពរីកូន"
 
 
+ZODIAC_DETAIL = {
+    "អារីស": ("ចៀម ♈ (21 មីនា – 19 មេសា)", "ក្លាហាន ស្មោះត្រង់ ចាប់ផ្តើមលឿន", "ត្រូវរង់ចាំ និងស្តាប់ឱ្យច្រើនមុនសម្រេច"),
+    "ទូរ៉ូស": ("គោ ♉ (20 មេសា – 20 ឧសភា)", "អត់ធ្មត់ ស្មោះត្រង់ រក្សាតម្លៃ", "ត្រូវបើកចិត្តទទួលការផ្លាស់ប្តូរខ្លះ"),
+    "ជេមិនី": ("អ្នកភ្លោះ ♊ (21 ឧសភា – 20 មិថុនា)", "ឆ្លាត ចូលចិត្តទំនាក់ទំនង រហ័សប្រាជ្ញា", "ត្រូវបញ្ចប់គម្រោងឱ្យពេញលេញ"),
+    "ខេនស័រ": ("ក្ដាម ♋ (21 មិថុនា – 22 កក្កដា)", "ស្រឡាញ់គ្រួសារ ថែទាំអ្នកដទៃ មានអារម្មណ៍ជ្រៅ", "ត្រូវថែទាំខ្លួនឯងផងដែរ"),
+    "លេអូ": ("សិង្ហ ♌ (23 កក្កដា – 22 សីហា)", "ដឹកនាំ ទំនុកចិត្តខ្ពស់ ញញឹមជាមួយគេ", "ត្រូវស្តាប់គំនិតអ្នកដទៃផង"),
+    "វឺហ្គោ": ("កញ្ញា ♍ (23 សីហា – 22 កញ្ញា)", "ល្អិតល្អន់ ទទួលខុសត្រូវ ចូលចិត្តរបៀប", "ត្រូវកុំរិះរកកំហុសខ្លួនឯងច្រើនពេក"),
+    "លីបរ៉ា": ("ជញ្ជីង ♎ (23 កញ្ញា – 22 តុលា)", "យុត្តិធម៌ សិល្បៈ ស្វែងរកតុល្យភាព", "ត្រូវសម្រេចចិត្តឱ្យបានលឿន"),
+    "ស្កត់ហ្គីអូ": ("ស្វ៊ែ ♏ (23 តុលា – 21 វិច្ឆិកា)", "ជ្រៅជ្រះ ស្មោះត្រង់ និងមានឆន្ទៈខ្លាំង", "ត្រូវកុំសង្ស័យអ្នកដទៃលើសហេតុ"),
+    "សាជីតែរ": ("ធ្នូ ♐ (22 វិច្ឆិកា – 21 ធ្នូ)", "រីករាយ ចូលចិត្តដំណើរ ស្មោះត្រង់", "ត្រូវគិតពីផលវិបាកមុនសម្រេច"),
+    "កាពរីកូន": ("ពពែ ♑ (22 ធ្នូ – 19 មករា)", "ទទួលខុសត្រូវ មានវិន័យ ប្រុងប្រយ័ត្ន", "ត្រូវសម្រាកខ្លះ និងកុំធ្វើការហួសកម្លាំង"),
+    "អាកួរីស": ("ទឹកដប ♒ (20 មករា – 18 កុម្ភៈ)", "ឯករាជ្យ គិតច្នៃប្រឌិត ស្រឡាញ់សេរីភាព", "ត្រូវបង្ហាញអារម្មណ៍ឱ្យច្រើនជាងមុន"),
+    "ពីសេស": ("ត្រី ♓ (19 កុម្ភៈ – 20 មីនា)", "សេចក្តីមេត្តា សិល្បៈ ចិត្តទន់ភ្លន់", "ត្រូវកុំលង់ក្នុងការស្រមៃច្រើនពេក"),
+}
+
+ANIMAL_DETAIL = {
+    "ជូត": "🐭 ឆ្លាត រហ័ស សម្របខ្លួនបានល្អ ចេះរកឱកាស",
+    "ឆ្លូវ": "🐮 ការងារវិរិយភាព ស្មោះត្រង់ អត់ធ្មត់ ទទួលខុសត្រូវ",
+    "ខាល": "🐯 ក្លាហាន ដឹកនាំ ចូលចិត្តផ្លាស់ប្តូរ",
+    "ថោះ": "🐰 ស្លូតត្រង់ ស្រឡាញ់សន្តិភាព រស់នៅដោយស្ងប់",
+    "រោង": "🐲 មានមហិច្ឆតា ទំនុកចិត្ត ចេះទាក់ទាញ",
+    "ម្សាញ់": "🐍 ឆ្លាតវៃ ស៊ើបអង្កេត ស្ងប់ស្ងាត់ និងសម្រេចចិត្តល្អ",
+    "មមី": "🐴 សកម្ម សេរីភាព រីករាយ ចូលចិត្តការធ្វើដំណើរ",
+    "មមែ": "🐑 សុភាព សិល្បៈ សប្បាយ ស្រឡាញ់ភាពកក់ក្តៅ",
+    "វក": "🐵 ឆ្លាតវៃ ខ្លាំងផ្នែកគំនិត ចូលចិត្តលេង និងសំណួរ",
+    "រកា": "🐔 ល្អិតល្អន់ ទំនួលខុសត្រូវ ចូលចិត្តរបៀបរៀបរយ",
+    "ច": "🐶 ស្មោះត្រង់ ការពារគ្រួសារ ទុកចិត្តបាន",
+    "កុរ": "🐷 សប្បុរស ស្មោះត្រង់ ចូលចិត្តសុភមង្គល",
+}
+
+ELEMENT_DETAIL = {
+    "លោហៈ": "លោហៈ (មាស/ប្រាក់) — ច្បាស់លាស់ ម៉ឺងម៉ាត់ និងមានវិន័យ",
+    "ទឹក": "ទឹក — បត់បែនបាន ឆ្លាតវៃ ផ្លាស់ប្តូរងាយ",
+    "ឈើ": "ឈើ — ពង្រីក សុខដុមរមនា មានចិត្តសប្បុរស",
+    "ភ្លើង": "ភ្លើង — ក្តៅគគុក ខ្លាំងក្លា ចូលចិត្តសកម្មភាព",
+    "ដី": "ដី — ស្ថិរភាព ស្មោះត្រង់ ថែរក្សាគ្រួសារ",
+}
+
+
+HORO_SIGN_INFO = {
+    "កាពរីកូន": ("ដី", "មានវិន័យ ទទួលខុសត្រូវ និងចេះគ្រប់គ្រង", "ភាពតឹងរឹងពេក និងការធ្វើការហួសកម្រិត", "ត្នោត", 8, "ទូរ៉ូស, វឺហ្គោ"),
+    "អាកួរីស": ("ខ្យល់", "ឆ្លាត ច្នៃប្រឌិត និងមានគំនិតថ្មី", "ភាពឯកោ និងការពិបាកបញ្ចប់រឿង", "ខៀវ", 4, "ជេមិនី, លីបរ៉ា"),
+    "ពីសេស": ("ទឹក", "សប្បុរស ស្រមើស្រមៃ និងមានចិត្តសិល្បៈ", "ការងាយជឿ និងការគិតច្រើនពេក", "ស្វាយ", 7, "ខេនស័រ, ស្កត់ហ្គីអូ"),
+    "អារីស": ("ភ្លើង", "ក្លាហាន ខិតខំ និងធ្វើការសម្រេចចិត្តលឿន", "ចិត្តឆាប់ខឹង និងចង់ឈ្នះគ្រប់ពេល", "ក្រហម", 9, "លេអូ, សាជីតែរ"),
+    "ទូរ៉ូស": ("ដី", "អត់ធ្មត់ ស្មោះត្រង់ និងចូលចិត្តសុខដុម", "ភាពរឹងចចេស និងការមិនចង់ផ្លាស់ប្តូរ", "បៃតង", 6, "កាពរីកូន, វឺហ្គោ"),
+    "ជេមិនី": ("ខ្យល់", "ឆាប់រៀន ចេះនិយាយ និងមានមិត្តច្រើន", "ការមិនស្ថិតស្ថេរ និងការនិយាយលឿនពេក", "លឿង", 5, "អាកួរីស, លីបរ៉ា"),
+    "ខេនស័រ": ("ទឹក", "មានចិត្តថែរក្សា ស្មោះ និងយកចិត្តទុកដាក់គ្រួសារ", "ភាពប្រែប្រួលអារម្មណ៍ និងការចងចាំអតីតកាល", "ស", 2, "ពីសេស, ស្កត់ហ្គីអូ"),
+    "លេអូ": ("ភ្លើង", "ដឹកនាំ សប្បាយ និងមានទំនុកចិត្តខ្ពស់", "ភាពអំនួត និងចូលចិត្តជាទីកត់សម្គាល់", "មាស", 1, "អារីស, សាជីតែរ"),
+    "វឺហ្គោ": ("ដី", "ល្អិតល្អន់ ប្រុងប្រយ័ត្ន និងជួយអ្នកដទៃ", "ការរិះគន់ខ្លួនឯងច្រើនពេក", "ខៀវចាស់", 5, "ទូរ៉ូស, កាពរីកូន"),
+    "លីបរ៉ា": ("ខ្យល់", "សមតុល្យ សុភាព និងចូលចិត្តយុត្តិធម៌", "ការសម្រេចចិត្តយឺត និងចង់ពេញចិត្តគ្រប់គ្នា", "ផ្កាឈូក", 6, "ជេមិនី, អាកួរីស"),
+    "ស្កត់ហ្គីអូ": ("ទឹក", "ខ្លាំងក្នុងចិត្ត ស្មោះ និងមានការយល់ដឹងជ្រៅ", "ភាពច្រណែន និងការសង្ស័យច្រើន", "ក្រហមចាស់", 9, "ខេនស័រ, ពីសេស"),
+    "សាជីតែរ": ("ភ្លើង", "រីករាយ ស្មោះត្រង់ និងចូលចិត្តការផ្សងព្រេង", "ការនិយាយចេញមុខ និងការមិនគិតមុនពេលធ្វើ", "ស្វាយ", 3, "អារីស, លេអូ"),
+}
+
+HORO_ANIMAL_INFO = {
+    "ជូត": ("ឆ្លាត ខិតខំ និងចេះសន្សំ", "ចិត្តលឿន និងភាពភ័យ", "ឆ្លូវ, រោង"),
+    "ឆ្លូវ": ("រឹងមាំ អត់ធ្មត់ និងស្មោះត្រង់", "ចិត្តរឹងពេក", "ជូត, ម្សាញ់"),
+    "ខាល": ("ក្លាហាន ចិត្តធំ និងដឹកនាំបាន", "ខឹងលឿន", "មមី, ច"),
+    "ថោះ": ("សុភាព ស្ងប់ និងមានមេត្តា", "ខ្លាចការប្រឈម", "មមែ, កុរ"),
+    "រោង": ("មានអំណាច ឆាប់ទទួលបានការគោរព", "អួតខ្លួន", "ជូត, វក"),
+    "ម្សាញ់": ("ឆ្លាតវៃ ស៊ើបអង្កេតល្អ", "ឆ្លាតពេកនឹងបោកខ្លួនឯង", "ឆ្លូវ, រកា"),
+    "មមី": ("សកម្ម ស្មោះ និងចូលចិត្តសេរីភាព", "ឆាប់ខឹង", "ខាល, ច"),
+    "មមែ": ("សិល្បៈ ទន់ភ្លន់ និងចិត្តល្អ", "ខ្ជិល និងចូលចិត្តពឹងអ្នកដទៃ", "ថោះ, កុរ"),
+    "វក": ("ឆ្លាត កម្សាន្ត និងដោះស្រាយបញ្ហាលឿន", "ឆាប់ផ្លាស់ចិត្ត", "ជូត, រោង"),
+    "រកា": ("ត្រង់ ខិតខំ និងមានវិន័យ", "ចង់ផ្ទៀងផ្ទាត់ពេក", "ម្សាញ់, ឆ្លូវ"),
+    "ច": ("ស្មោះ យុត្តិធម៌ និងការពារមិត្ត", "ខ្វល់ខ្វាយច្រើន", "ខាល, មមី"),
+    "កុរ": ("ដើម មេត្តា និងចូលចិត្តជួយអ្នកដទៃ", "ងាយជឿអ្នកដទៃ", "ថោះ, មមែ"),
+}
+
+HORO_LOVE = ["ថ្ងៃនេះគួរនិយាយអ្វីដែលមានន័យជាមួយគូស្នេហ៍ 💕", "មិត្តភាពអាចក្លាយជាក្តីស្រលាញ់ 💗",
+             "សូមអត់ធ្មត់ជាមួយអ្នកជិតស្និទ្ធ 🤍", "ថ្ងៃនេះល្អសម្រាប់ការអញ្ជើញនរណាម្នាក់ទទួលទាន 🍽",
+             "ការសរសើរខ្លីៗនឹងធ្វើឱ្យទំនាក់ទំនងកាន់តែល្អ 🌹"]
+HORO_WORK = ["ការងារដែលរៀបចំល្អនឹងទទួលបានលទ្ធផលល្អ 📈", "ស្តាប់មតិអ្នកដទៃមុនសម្រេចចិត្ត 🧩",
+             "ថ្ងៃនេះល្អសម្រាប់ផែនការថ្មី និងការសរសេរ ✍️", "ប្រុងប្រយ័ត្នកំហុសលេខ និងឯកសារ 🗂",
+             "ការសហការជាក្រុមនឹងនាំមកនូវជោគជ័យ 🤝"]
+HORO_MONEY = ["ចំណាយប្រកបដោយប្រាជ្ញា និងកុំទិញរបស់ដោយកំហឹង 💰", "ឱកាសសន្សំលុយកើតឡើងតាមរយៈការរៀបចំ 🏦",
+              "កុំចូលរួមការវិនិយោគដោយមិនស្រាវជ្រាវ 📊", "ថ្ងៃនេះល្អសម្រាប់ការកត់ត្រាចំណាយ 🧾",
+              "ប្រាក់ចំណូលអាចមានការកើនឡើងបន្តិច 🪙"]
+HORO_HEALTH = ["ដើរលេងបន្តិចនឹងជួយឱ្យចិត្តស្ងប់ 🚶", "ផឹកទឹកឱ្យបានគ្រប់គ្រាន់ 💧",
+               "ដេកឱ្យបាន ៧–៨ ម៉ោង 😴", "ញ៉ាំបន្លែ និងផ្លែឈើបន្ថែមថ្ងៃនេះ 🥗",
+               "ការសម្រាកខ្លីៗនឹងជួយកាត់បន្ថយភាពតានតឹង 🧘"]
+
+
 async def horoscope_cmd(u, c):
-    usage = "ប្រើ៖ /horoscope ថ្ងៃ-ខែ-ឆ្នាំកំណើត\nឧទាហរណ៍: /horoscope 15-04-1995"
+    usage = ("ប្រើ៖ /horoscope ថ្ងៃ-ខែ-ឆ្នាំកំណើត\n"
+             "ឧទាហរណ៍: /horoscope 15-04-1995")
     try:
         b = dt.datetime.strptime(args_text(c).replace("/", "-"), "%d-%m-%Y").date()
     except ValueError:
         return await u.message.reply_text(usage)
-    today = dt.datetime.now(TZ).timetuple().tm_yday
     sign = western_sign(b.month, b.day)
+    el, strong, weak, color, num, compat = HORO_SIGN_INFO[sign]
     animal = KH_ANIMALS[(b.year - 4) % 12]
-    element = KH_ELEMENTS[b.year % 10]
-    msg = HORO_MSGS[(today + b.day) % len(HORO_MSGS)]
-    await u.message.reply_text(
-        f"🔮 ហោរាសាស្ត្រ\n\n♈ រាសីតាមថ្ងៃកំណើត: {sign}\n"
-        f"🐲 ឆ្នាំកំណើត: {animal} (ធាតុ{element})\n\n"
-        f"✨ ការព្យាករណ៍ថ្ងៃនេះ:\n{msg}\n\n"
-        "⚠️ ជាការកម្សាន្តប៉ុណ្ណោះ មិនមែនជាការសម្រេចចិត្តពិត")
+    a_strong, a_weak, a_compat = HORO_ANIMAL_INFO[animal]
+    a_element = KH_ELEMENTS[b.year % 10]
+    doy = dt.datetime.now(TZ).timetuple().tm_yday
+    idx = doy + b.day
+    lines = [
+        f"🔮 ហោរាសាស្ត្រ ថ្ងៃទី {dt.datetime.now(TZ):%d-%m-%Y}",
+        "",
+        f"♈ រាសី: {sign} (ធាតុ{el})",
+        f"🐲 ឆ្នាំកំណើត: {animal} (ធាតុ{a_element})",
+        "",
+        f"✨ ចំណុចខ្លាំង: {strong}",
+        f"⚠️ ត្រូវប្រុងប្រយ័ត្ន: {weak}",
+        f"🐾 ឆ្នាំ{animal}: {a_strong}; ប្រុងប្រយ័ត្ន {a_weak}",
+        "",
+        f"🎨 ពណ៌សំណាង: {color}   🔢 លេខសំណាង: {num}",
+        f"💞 សមគ្នាតាមរាសី: {compat}",
+        f"🤝 សមគ្នាតាមឆ្នាំ: {a_compat}",
+        "",
+        "📅 ការព្យាករណ៍ថ្ងៃនេះ:",
+        f"💕 ស្នេហ៍: {HORO_LOVE[idx % len(HORO_LOVE)]}",
+        f"💼 ការងារ: {HORO_WORK[idx % len(HORO_WORK)]}",
+        f"💰 ប្រាក់: {HORO_MONEY[idx % len(HORO_MONEY)]}",
+        f"🌿 សុខភាព: {HORO_HEALTH[idx % len(HORO_HEALTH)]}",
+        "",
+        "⚠️ ជាការកម្សាន្តប៉ុណ្ណោះ មិនមែនជាការសម្រេចចិត្តពិត",
+    ]
+    await u.message.reply_text("\n".join(lines))
 
 
 HELP = "\n".join([
@@ -1684,7 +1990,7 @@ COMMANDS = {
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
     "reveal": reveal,
-    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "fuel": fuel_cmd, "setfuel": setfuel_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "testdaily": testdaily_cmd, "activity": activity_cmd, "fuel": fuel_cmd, "setfuel": setfuel_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
@@ -1704,6 +2010,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, schedule_delete), group=1)
     app.job_queue.run_daily(daily_job, dt.time(7, 0, tzinfo=TZ))
+    app.job_queue.run_daily(inactive_sweep, dt.time(6, 0, tzinfo=TZ))
     app.job_queue.run_repeating(sweep_deletes, interval=30, first=15)
     print("Koval bot is running...")
     app.run_polling()
