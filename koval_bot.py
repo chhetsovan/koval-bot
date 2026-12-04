@@ -39,7 +39,6 @@ AI_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 AI_MODEL = os.getenv("AI_MODEL", "claude-sonnet-5-5")
 FINNHUB_KEY = os.getenv("FINNHUB_KEY", "").strip()
 # ក្រុមដែលអនុញ្ញាតឱ្យប្រើ bot (ដាក់លេខ Chat ID បំបែកដោយក្បៀស)។ ទទេ = អនុញ្ញាតគ្រប់ក្រុម
-ALLOWED_CHAT_IDS = {x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",") if x.strip()}
 TZ = ZoneInfo("Asia/Phnom_Penh")
 DATA_DIR = os.getenv("DATA_DIR", ".")
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -1821,20 +1820,23 @@ async def horoscope_cmd(u, c):
 
 
 async def guard(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    """ការពារ bot: ប្រើបានតែក្នុងក្រុមដែលអនុញ្ញាត មិនប្រើក្នុង chat ផ្ទាល់"""
-    chat = u.effective_chat
+    """ការពារ bot: ប្រើបានតែក្នុងក្រុមដែលអនុញ្ញាត និងមិនប្រើក្នុង chat ផ្ទាល់ (លើកលែងម្ចាស់)"""
+    chat, user = u.effective_chat, u.effective_user
     if not chat:
         return
     msg = u.effective_message
     text = (msg.text or "") if msg else ""
-    if text.startswith("/chatid"):
-        return  # អនុញ្ញាតឱ្យយកលេខ Chat ID គ្រប់ទីកន្លែង
     if chat.type == "private":
+        if OWNER_ID and user and user.id == OWNER_ID:
+            return
+        if not OWNER_ID and text.startswith("/chatid"):
+            return  # ដំបូង ត្រូវដឹង ID របស់អ្នក
         if msg:
             await msg.reply_text("🔒 Bot នេះប្រើបានតែក្នុងក្រុមដែលបានអនុញ្ញាតប៉ុណ្ណោះ")
         raise ApplicationHandlerStop
-    if ALLOWED_CHAT_IDS and str(chat.id) not in ALLOWED_CHAT_IDS:
-        print(f"[ការពារ] ចាកចេញពីក្រុមដែលមិនបានអនុញ្ញាត {chat.id}")
+    allowed = allowed_chat_ids()
+    if allowed and chat.id not in allowed:
+        print(f"[ការពារ] ចាកចេញពីក្រុមដែលមិនអនុញ្ញាត {chat.id}")
         try:
             await c.bot.leave_chat(chat.id)
         except Exception as e:
@@ -1956,25 +1958,7 @@ def allowed_chat_ids():
     return {int(x) for x in raw.replace(" ", "").split(",") if x.lstrip("-").isdigit()}
 
 
-async def access_gate(u: Update, c: ContextTypes.DEFAULT_TYPE):
-    """បង្ហាញការប្រើប្រាស់តែក្នុងក្រុមដែលអនុញ្ញាតប៉ុណ្ណោះ"""
-    chat, user = u.effective_chat, u.effective_user
-    if chat is None:
-        return
-    if chat.type == "private":
-        if OWNER_ID and user and user.id == OWNER_ID:
-            return
-        if not OWNER_ID and u.effective_message and (u.effective_message.text or "").startswith("/chatid"):
-            return  # ដំបូង ត្រូវដឹង ID របស់អ្នក
-        raise ApplicationHandlerStop
-    allowed = allowed_chat_ids()
-    if allowed and chat.id not in allowed:
-        print(f"[ការពារ] ចាកចេញពីក្រុមដែលមិនអនុញ្ញាត {chat.id}")
-        try:
-            await c.bot.leave_chat(chat.id)
-        except Exception as e:
-            print(f"[ការពារ] មិនអាចចាកចេញ {chat.id}: {e!r}")
-        raise ApplicationHandlerStop
+
 
 
 def main():
@@ -1987,7 +1971,6 @@ def main():
            .bot(AutoDeleteBot(token=BOT_TOKEN, defaults=defaults))
            .build())
     app.add_handler(MessageHandler(filters.ALL, guard), group=-1)
-    app.add_handler(MessageHandler(filters.ALL, access_gate), group=-1)
     for name, fn in COMMANDS.items():
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_member))
@@ -1997,6 +1980,7 @@ def main():
     app.job_queue.run_daily(daily_job, dt.time(7, 0, tzinfo=TZ))
     app.job_queue.run_daily(inactive_sweep, dt.time(6, 0, tzinfo=TZ))
     app.job_queue.run_repeating(sweep_deletes, interval=30, first=15)
+    print(f"[ការកំណត់] OWNER_ID={OWNER_ID} ក្រុមអនុញ្ញាត={sorted(allowed_chat_ids())}")
     print("Koval bot កំពុងដំណើរការ...")
     app.run_polling()
 
