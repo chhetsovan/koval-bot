@@ -26,12 +26,13 @@ from telegram import ChatPermissions, Update
 from telegram.ext import (Application, CommandHandler, ContextTypes, Defaults,
                           ExtBot, MessageHandler, filters)
 
-BOT_DELETE_SECONDS = 5 * 60 * 60        # សារ bot លុបបន្ទាប់ពី 5 ម៉ោង
+BOT_DELETE_SECONDS = 5 * 60 * 60        # សារ bot ក្នុងក្រុម លុបបន្ទាប់ពី 5 ម៉ោង
+PRIVATE_DELETE_SECONDS = 15 * 60        # សារ bot ក្នុង chat ផ្ទាល់ លុបបន្ទាប់ពី 15 នាទី
 INACTIVE_DAYS = 15  # សមាជិកមិនមានសកម្មភាពលើសនេះ នឹងត្រូវ Ban
 MEMBER_DELETE_SECONDS = 24 * 60 * 60  # សារសមាជិកក្នុងក្រុម លុបបន្ទាប់ពី 24 ម៉ោង
 NO_DELETE = {"sendPoll"}   # មិនលុប poll ព្រោះលុបហើយ vote ក៏បាត់
 
-from khmer_food import FOODS
+from khmer_food import FOODS, THAI_FOODS
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 AI_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
@@ -1206,9 +1207,6 @@ async def build_daily(chat_id):
         parts.append("\n📰 ព័ត៌មាន\n" + "\n".join(f"• {t}" for t in titles))
     except Exception:
         pass
-    ft = fuel_text()
-    if ft:
-        parts.append("\n" + ft)
     today_s = dt.datetime.now(TZ).strftime("%d-%m")
     bd = [v["name"] for v in DATA["birthdays"].get(str(chat_id), {}).values() if v["date"] == today_s]
     if bd:
@@ -1311,15 +1309,6 @@ async def stock(u, c):
 
 
 # ---------------------------------------------------------------- [8] fixtures (3 days ahead)
-async def fixtures(u, c):
-    await u.message.reply_text(
-        "⚽ ការប្រកួត និងលទ្ធផលកីឡា\n\n"
-        "🔗 Soccerway: https://www.soccerway.com/\n"
-        "🔗 Thscore: https://www.thscore.com/\n"
-        "🔗 NowGoal: https://www.nowgoal.com/",
-        disable_web_page_preview=True)
-
-
 # ---------------------------------------------------------------- [9] Khmer calendar
 KH_MONTHS = ["មករា", "កុម្ភៈ", "មីនា", "មេសា", "ឧសភា", "មិថុនា",
              "កក្កដា", "សីហា", "កញ្ញា", "តុលា", "វិច្ឆិកា", "ធ្នូ"]
@@ -1381,18 +1370,27 @@ async def calendar_cmd(u, c):
 
 # ---------------------------------------------------------------- [12] Khmer food
 async def food_cmd(u, c):
-    raw = args_text(c)
+    # /food                 -> បញ្ជីម្ហូបខ្មែរ 100 មុខ
+    # /food <លេខ|ឈ្មោះ|random>  -> ម្ហូបខ្មែរ
+    # /food th               -> បញ្ជីម្ហូបថៃ 100 មុខ
+    # /food th <លេខ|ឈ្មោះ|random> -> ម្ហូបថៃ
+    args = list(c.args)
+    pool, label = FOODS, "ខ្មែរ"
+    if args and args[0].lower() in ("th", "ថៃ"):
+        pool, label = THAI_FOODS, "ថៃ"
+        args = args[1:]
+    raw = " ".join(args).strip()
     if not raw:
-        lines = ["🍲 ម្ហូបខ្មែរ 50 មុខ",
-                 "វាយ /food <លេខ> ឬ /food <ឈ្មោះ> ឬ /food random", ""]
-        lines += [f"{i + 1}. {f['name']}" for i, f in enumerate(FOODS)]
-        return await u.message.reply_text("\n".join(lines))
+        lines = [f"🍲 ម្ហូប{label} {len(pool)} មុខ",
+                 f"វាយ /food {'th ' if label == 'ថៃ' else ''}<លេខ> ឬ <ឈ្មោះ> ឬ random", ""]
+        lines += [f"{i + 1}. {f['name']}" for i, f in enumerate(pool)]
+        return await u.message.reply_text("\n".join(lines)[:4000])
     if raw.lower() == "random":
-        f = random.choice(FOODS)
-    elif raw.isdigit() and 1 <= int(raw) <= len(FOODS):
-        f = FOODS[int(raw) - 1]
+        f = random.choice(pool)
+    elif raw.isdigit() and 1 <= int(raw) <= len(pool):
+        f = pool[int(raw) - 1]
     else:
-        match = [x for x in FOODS if raw in x["name"]]
+        match = [x for x in pool if raw in x["name"]]
         if not match:
             return await u.message.reply_text(f"រកមិនឃើញម្ហូប \"{raw}\" ទេ 🍲 វាយ /food ដើម្បីមើលបញ្ជី")
         f = match[0]
@@ -1674,78 +1672,6 @@ KH_ANIMALS = ["ជូត", "ឆ្លូវ", "ខាល", "ថោះ", "រោ�
 
 
 # ---------------------------------------------------------------- [15] fuel & horoscope
-FUEL_KEYS = ["សាំងធម្មតា", "សាំងស៊ុបពែរ", "ម៉ាស៊ូត", "ហ្គាស"]
-FUEL_ALIAS = {"សាំង": "សាំងធម្មតា", "ធម្មតា": "សាំងធម្មតា", "ស៊ុពារ": "សាំងស៊ុបពែរ",
-              "ស៊ុបពែរ": "សាំងស៊ុបពែរ", "សាំងស៊ុពារ": "សាំងស៊ុបពែរ"}
-FUEL_LABEL = {"សាំងធម្មតា": "⛽ សាំងធម្មតា", "សាំងស៊ុបពែរ": "🚀 សាំងស៊ុបពែរ",
-              "ម៉ាស៊ូត": "🛢 ម៉ាស៊ូត", "ហ្គាស": "🔥 ហ្គាស (LPG)"}
-
-
-def fuel_text():
-    f = DATA.get("fuel")
-    if not f:
-        return None
-    hist = DATA.get("fuel_hist", [])
-    prev = hist[-2] if len(hist) >= 2 else None
-    lines = ["⛽ តម្លៃប្រចាំថ្ងៃ (រៀល/លីត្រ)", f"📅 ថ្ងៃទី {f['date']}", ""]
-    for k in FUEL_KEYS:
-        if k not in f["prices"]:
-            continue
-        cur = f["prices"][k]
-        line = f"• {FUEL_LABEL[k]}: {cur:,} ៛"
-        if prev and k in prev["prices"]:
-            diff = cur - prev["prices"][k]
-            if diff > 0:
-                line += f"  ▲ ឡើង {diff:,} ៛"
-            elif diff < 0:
-                line += f"  ▼ ចុះ {-diff:,} ៛"
-            else:
-                line += "  ➖ មិនប្រែប្រួល"
-        lines.append(line)
-    if prev:
-        lines += ["", f"📊 ប្រៀបធៀបនឹងថ្ងៃទី {prev['date']}"]
-    lines.append("⚠️ តម្លៃ admin បញ្ចូលតាមប្រកាសផ្លូវការ")
-    return "\n".join(lines)
-
-
-async def fuel_cmd(u, c):
-    t = fuel_text()
-    if not t:
-        return await u.message.reply_text(
-            "⛽ មិនទាន់មានតម្លៃទេ\n"
-            "(admin: /setfuel សាំងធម្មតា 4500 សាំងស៊ុបពែរ 5000 ម៉ាស៊ូត 4800 ហ្គាស 4000)")
-    await u.message.reply_text(t)
-
-
-async def setfuel_cmd(u, c):
-    if not await is_admin(u, c):
-        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
-    args = list(c.args)
-    prices = {}
-    try:
-        for i in range(0, len(args) - 1, 2):
-            name = FUEL_ALIAS.get(args[i], args[i])
-            if name in FUEL_KEYS:
-                prices[name] = int(float(args[i + 1].replace(",", "")))
-    except ValueError:
-        prices = {}
-    if not prices:
-        return await u.message.reply_text(
-            "ប្រើ៖ /setfuel សាំងធម្មតា 4500 សាំងស៊ុបពែរ 5000 ម៉ាស៊ូត 4800 ហ្គាស 4000")
-    old = DATA.get("fuel", {}).get("prices", {})
-    current = {FUEL_ALIAS.get(k, k): v for k, v in old.items()}
-    current.update(prices)
-    today = dt.datetime.now(TZ).strftime("%d-%m-%Y")
-    entry = {"date": today, "prices": dict(current)}
-    hist = DATA.setdefault("fuel_hist", [])
-    if hist and hist[-1]["date"] == today:
-        hist[-1] = entry
-    else:
-        hist.append(entry)
-    del hist[:-30]
-    DATA["fuel"] = entry
-    save()
-    await u.message.reply_text("✅ បានកែតម្លៃ\n\n" + fuel_text())
 
 
 KH_ZODIAC = [((1, 20), "កាពរីកូន"), ((2, 19), "អាកួរីស"), ((3, 20), "ពីសេស"), ((4, 19), "អារីស"),
@@ -1895,11 +1821,10 @@ async def horoscope_cmd(u, c):
 HELP = "\n".join([
     "🤖 Koval Bot - បញ្ជី Command",
     "😄 ជជែក: /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact",
-    "⚽ កីឡា: /sport /fixtures",
+    "⚽ កីឡា: /sport",
     "🍲 ម្ហូប: /food",
     "🩺 សុខភាព: /health /exercise /diet /bmr",
     "📰 ព័ត៌មាន: /news /tech /weather /exchange /gold /stock /crypto /today /holiday /trend",
-    "⛽ តម្លៃ: /fuel /setfuel",
     "🔮 ហោរាសាស្ត្រ: /horoscope",
     "💹 Forex: /forex",
     "🎮 ល្បែង: /quiz /guess /dice /coin /rps /wordgame /math /story /poll /rank /reveal",
@@ -1972,8 +1897,12 @@ class AutoDeleteBot(ExtBot):
         result = await super()._post(endpoint, data, *args, **kwargs)
         if endpoint.startswith("send") and endpoint not in NO_DELETE and isinstance(result, dict):
             chat = result.get("chat", {})
-            if chat.get("type") in ("group", "supergroup") and result.get("message_id"):
-                queue_delete(chat["id"], result["message_id"], BOT_DELETE_SECONDS)
+            ctype = chat.get("type")
+            if result.get("message_id"):
+                if ctype in ("group", "supergroup"):
+                    queue_delete(chat["id"], result["message_id"], BOT_DELETE_SECONDS)
+                elif ctype == "private":
+                    queue_delete(chat["id"], result["message_id"], PRIVATE_DELETE_SECONDS)
         return result
 
 
@@ -1990,7 +1919,7 @@ COMMANDS = {
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
     "reveal": reveal,
-    "stock": stock, "fixtures": fixtures, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "testdaily": testdaily_cmd, "activity": activity_cmd, "fuel": fuel_cmd, "setfuel": setfuel_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "stock": stock, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "testdaily": testdaily_cmd, "activity": activity_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
