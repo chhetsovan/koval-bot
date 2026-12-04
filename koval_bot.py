@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 import html
 import httpx
 from telegram import ChatPermissions, Update
-from telegram.ext import (Application, CommandHandler, ContextTypes, Defaults,
+from telegram.ext import (ApplicationHandlerStop, Application, CommandHandler, ContextTypes, Defaults,
                           ExtBot, MessageHandler, filters)
 
 BOT_DELETE_SECONDS = 5 * 60 * 60        # សារ bot ក្នុងក្រុម លុបបន្ទាប់ពី 5 ម៉ោង
@@ -38,6 +38,8 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 AI_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 AI_MODEL = os.getenv("AI_MODEL", "claude-sonnet-5-5")
 FINNHUB_KEY = os.getenv("FINNHUB_KEY", "").strip()
+# ក្រុមដែលអនុញ្ញាតឱ្យប្រើ bot (ដាក់លេខ Chat ID បំបែកដោយក្បៀស)។ ទទេ = អនុញ្ញាតគ្រប់ក្រុម
+ALLOWED_CHAT_IDS = {x.strip() for x in os.getenv("ALLOWED_CHAT_IDS", "").split(",") if x.strip()}
 TZ = ZoneInfo("Asia/Phnom_Penh")
 DATA_DIR = os.getenv("DATA_DIR", ".")
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -1818,6 +1820,28 @@ async def horoscope_cmd(u, c):
     await u.message.reply_text("\n".join(lines))
 
 
+async def guard(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    """ការពារ bot: ប្រើបានតែក្នុងក្រុមដែលអនុញ្ញាត មិនប្រើក្នុង chat ផ្ទាល់"""
+    chat = u.effective_chat
+    if not chat:
+        return
+    msg = u.effective_message
+    text = (msg.text or "") if msg else ""
+    if text.startswith("/chatid"):
+        return  # អនុញ្ញាតឱ្យយកលេខ Chat ID គ្រប់ទីកន្លែង
+    if chat.type == "private":
+        if msg:
+            await msg.reply_text("🔒 Bot នេះប្រើបានតែក្នុងក្រុមដែលបានអនុញ្ញាតប៉ុណ្ណោះ")
+        raise ApplicationHandlerStop
+    if ALLOWED_CHAT_IDS and str(chat.id) not in ALLOWED_CHAT_IDS:
+        print(f"[ការពារ] ចាកចេញពីក្រុមដែលមិនបានអនុញ្ញាត {chat.id}")
+        try:
+            await c.bot.leave_chat(chat.id)
+        except Exception as e:
+            print(f"[ការពារ] មិនអាចចាកចេញ {chat.id}: {e!r}")
+        raise ApplicationHandlerStop
+
+
 HELP = "\n".join([
     "🤖 Koval Bot - បញ្ជី Command",
     "😄 ជជែក: /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact",
@@ -1923,6 +1947,36 @@ COMMANDS = {
 }
 
 
+# ---------------------------------------------------------------- access control
+OWNER_ID = int(os.getenv("OWNER_ID", "0") or 0)  # លេខ Telegram ID របស់អ្នក (ប្រើក្នុង chat ផ្ទាល់)
+
+
+def allowed_chat_ids():
+    raw = os.getenv("ALLOWED_CHAT_IDS") or os.getenv("DAILY_CHAT_IDS", "")
+    return {int(x) for x in raw.replace(" ", "").split(",") if x.lstrip("-").isdigit()}
+
+
+async def access_gate(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    """បង្ហាញការប្រើប្រាស់តែក្នុងក្រុមដែលអនុញ្ញាតប៉ុណ្ណោះ"""
+    chat, user = u.effective_chat, u.effective_user
+    if chat is None:
+        return
+    if chat.type == "private":
+        if OWNER_ID and user and user.id == OWNER_ID:
+            return
+        if not OWNER_ID and u.effective_message and (u.effective_message.text or "").startswith("/chatid"):
+            return  # ដំបូង ត្រូវដឹង ID របស់អ្នក
+        raise ApplicationHandlerStop
+    allowed = allowed_chat_ids()
+    if allowed and chat.id not in allowed:
+        print(f"[ការពារ] ចាកចេញពីក្រុមដែលមិនអនុញ្ញាត {chat.id}")
+        try:
+            await c.bot.leave_chat(chat.id)
+        except Exception as e:
+            print(f"[ការពារ] មិនអាចចាកចេញ {chat.id}: {e!r}")
+        raise ApplicationHandlerStop
+
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("សូមកំណត់ BOT_TOKEN (export BOT_TOKEN=xxxx)")
@@ -1932,6 +1986,8 @@ def main():
     app = (Application.builder()
            .bot(AutoDeleteBot(token=BOT_TOKEN, defaults=defaults))
            .build())
+    app.add_handler(MessageHandler(filters.ALL, guard), group=-1)
+    app.add_handler(MessageHandler(filters.ALL, access_gate), group=-1)
     for name, fn in COMMANDS.items():
         app.add_handler(CommandHandler(name, fn))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_member))
