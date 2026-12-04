@@ -378,7 +378,7 @@ async def digest_block(title, url, n=4):
                 return [title, "", summ]
         return [title, ""] + body
     except Exception as e:
-        print(f"[digest] {url}: {e!r}")
+        print(f"[ព័ត៌មាន] មិនអាចទាញ {url}: {e!r}")
         return [title, "", "មិនអាចទាញព័ត៌មានបានទេ 😢"]
 
 
@@ -396,7 +396,7 @@ async def send_feed(u, title, url, n=5):
         await u.message.reply_text("មិនអាចទាញព័ត៌មានបានទេ 😢")
 
 
-KH_FEEDS = [("Nokor Wat News", "https://nokorwatnews.com/feed"),
+KH_FEEDS = [
             ("Khmer Breaking News", "https://kbn.news/feed")]
 
 
@@ -424,7 +424,7 @@ async def digest(urls, n=5):
         try:
             items += await feed_items(url, n)
         except Exception as e:
-            print(f"[digest] {url} failed: {e!r}")
+            print(f"[ព័ត៌មាន] មិនអាចទាញ {url}: {e!r}")
     if not items:
         return "មិនអាចទាញព័ត៌មានបានទេ 😢"
     if AI_KEY:
@@ -509,7 +509,7 @@ async def weather_at(lat, lon, name=None):
         wet = [(t[11:16], pr) for t, pr in upcoming if pr is not None and pr >= 40]
         rain = rain_line(wet)
     except Exception as e:
-        print(f"[weather] open-meteo failed for {name}: {e!r}; trying wttr.in")
+        print(f"[អាកាសធាតុ] Open-Meteo បរាជ័យសម្រាប់ {name}: {e!r}; សាក wttr.in")
         w = await get_json(f"https://wttr.in/{lat},{lon}", format="j1")
         c0 = w["current_condition"][0]
         en = c0["weatherDesc"][0]["value"].lower()
@@ -558,7 +558,7 @@ async def weather(u, c):
         try:
             return await u.message.reply_text(await weather_text(args_text(c)))
         except Exception as e:
-            print(f"[weather] /weather failed: {e!r}")
+            print(f"[អាកាសធាតុ] /weather បរាជ័យ: {e!r}")
             return await u.message.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
     WAIT_LOC[(u.effective_chat.id, u.effective_user.id)] = dt.datetime.now(dt.timezone.utc)
     await u.message.reply_text(
@@ -587,7 +587,7 @@ async def on_location(u: Update, c: ContextTypes.DEFAULT_TYPE):
         try:
             await u.message.reply_text(await weather_at(loc.latitude, loc.longitude))
         except Exception as e:
-            print(f"[weather] location failed: {e!r}")
+            print(f"[អាកាសធាតុ] ទីតាំងបរាជ័យ: {e!r}")
             await u.message.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
         return
     if sh and (now - sh).total_seconds() <= 300:
@@ -716,7 +716,7 @@ async def trend(u, c):
             used = day
             break
         except Exception as e:
-            print(f"[trend] no data for {day:%Y-%m-%d}: {e!r}")
+            print(f"[ពេញនិយម] គ្មានទិន្នន័យថ្ងៃ {day:%Y-%m-%d}: {e!r}")
     if not d:
         return await u.message.reply_text("មិនអាចទាញប្រធានបទពេញនិយមបានទេ 😢 សាកម្តងទៀតពេលក្រោយ")
     try:
@@ -732,7 +732,7 @@ async def trend(u, c):
         lines += ["", "ℹ️ ប្រធានបទទាំងនេះជាអ្វីដែលមនុស្សជាច្រើនស្វែងរក ឬអាននៅលើ Wikipedia អង់គ្លេសក្នុងថ្ងៃនោះ"]
         await u.message.reply_text("\n".join(lines))
     except Exception as e:
-        print(f"[trend] parse error: {e!r}")
+        print(f"[ពេញនិយម] បរាជ័យក្នុងការអាន: {e!r}")
         await u.message.reply_text("មិនអាចទាញប្រធានបទពេញនិយមបានទេ 😢")
 
 
@@ -1221,12 +1221,12 @@ async def daily_job(ctx: ContextTypes.DEFAULT_TYPE):
     env_ids = {x.strip() for x in os.getenv("DAILY_CHAT_IDS", "").split(",") if x.strip()}
     off = DATA.get("daily_off", {})
     ids = (set(DATA["daily"]) | env_ids) - set(off)
-    print(f"[daily] sending to {len(ids)} chat(s)")
+    print(f"[ថ្ងៃប្រចាំថ្ងៃ] កំពុងផ្ញើទៅ {len(ids)} ក្រុម")
     for cid in ids:
         try:
             await ctx.bot.send_message(int(cid), await build_daily(cid))
         except Exception as e:
-            print(f"[daily] failed for {cid}: {e!r}")
+            print(f"[ថ្ងៃប្រចាំថ្ងៃ] បរាជ័យសម្រាប់ក្រុម {cid}: {e!r}")
 
 
 async def daily(u, c):
@@ -1542,16 +1542,16 @@ async def sweep_deletes(ctx: ContextTypes.DEFAULT_TYPE):
         chat_id, msg_id, _, tries = (list(item) + [0])[:4]
         try:
             await ctx.bot.delete_message(chat_id, msg_id)
-            print(f"[autodel] deleted {msg_id} in {chat_id}")
+            print(f"[លុបសារ] បានលុប {msg_id} ក្នុងក្រុម {chat_id}")
         except Exception as e:
             low = str(e).lower()
             if "not found" in low or "can't be deleted" in low:
-                print(f"[autodel] already gone {msg_id} in {chat_id}: {e!r}")
+                print(f"[លុបសារ] បានលុបរួចហើយ {msg_id} ក្នុងក្រុម {chat_id}: {e!r}")
             elif tries < 10:
-                print(f"[autodel] retry {msg_id} in {chat_id} ({tries + 1}): {e!r}")
+                print(f"[លុបសារ] ព្យាយាមម្តងទៀត {msg_id} ក្នុងក្រុម {chat_id} (លើកទី {tries + 1}): {e!r}")
                 keep.append([chat_id, msg_id, now + 60, tries + 1])
             else:
-                print(f"[autodel] GIVE UP {msg_id} in {chat_id}: {e!r}")
+                print(f"[លុបសារ] បោះបង់ {msg_id} ក្នុងក្រុម {chat_id}: {e!r}")
     DATA["pending_del"] = keep
     save()
 
@@ -1571,11 +1571,11 @@ async def inactive_sweep(ctx: ContextTypes.DEFAULT_TYPE):
                     changed = True
                     continue
                 await ctx.bot.ban_chat_member(int(chat_id), int(uid))
-                print(f"[inactive] banned {info.get('name')} ({uid}) from {chat_id}")
+                print(f"[អសកម្ម] បាន Ban {info.get('name')} ({uid}) ពីក្រុម {chat_id}")
                 users.pop(uid, None)
                 changed = True
             except Exception as e:
-                print(f"[inactive] FAILED {uid} in {chat_id}: {e!r}")
+                print(f"[អសកម្ម] បរាជ័យ {uid} ក្នុងក្រុម {chat_id}: {e!r}")
     if changed:
         save()
 
@@ -2012,7 +2012,7 @@ def main():
     app.job_queue.run_daily(daily_job, dt.time(7, 0, tzinfo=TZ))
     app.job_queue.run_daily(inactive_sweep, dt.time(6, 0, tzinfo=TZ))
     app.job_queue.run_repeating(sweep_deletes, interval=30, first=15)
-    print("Koval bot is running...")
+    print("Koval bot កំពុងដំណើរការ...")
     app.run_polling()
 
 
