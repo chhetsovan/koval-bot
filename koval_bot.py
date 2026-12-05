@@ -1650,6 +1650,31 @@ async def activity_cmd(u, c):
     await u.message.reply_text("\n".join(lines))
 
 
+async def checkprivacy_cmd(u, c):
+    """admin: ពិនិត្យការការពារសារក្នុងក្រុម"""
+    if not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
+    chat = u.effective_chat
+    if chat.type == "private":
+        return await u.message.reply_text("ពាក្យបញ្ជានេះប្រើក្នុងក្រុមប៉ុណ្ណោះ")
+    info = await c.bot.get_chat(chat.id)
+    protected = getattr(info, "has_protected_content", False)
+    me = await c.bot.get_chat_member(chat.id, c.bot.id)
+    can_del = me.status == "creator" or getattr(me, "can_delete_messages", False)
+    lines = [
+        "🔐 ការពិនិត្យការការពារក្រុម",
+        f"• ការហាមផ្ញើបន្ត/រក្សាទុក (ក្រុម): {'✅ បើក' if protected else '❌ បិទ'}",
+        f"• ការហាមផ្ញើបន្ត/រក្សាទុក (សារ bot): {'✅ បើក' if True else '❌ បិទ'}",
+        f"• ការបិទតំណពីសមាជិក: ✅ បើក (សារអត្ថបទ)",
+        f"• សិទ្ធិលុបសាររបស់ bot: {'✅ មាន' if can_del else '❌ គ្មាន'}",
+        "",
+        "⚠️ Telegram មិនអាចបិទការថតអេក្រង់ (screenshot) បានទេ",
+        "⚠️ សារសមាជិកក្នុងក្រុម bot មិនអាចបិទការ forward/save បានទេ",
+        "👉 ដើម្បីបិទសារសមាជិក៖ Group → Permissions → Restrict saving content ",
+    ]
+    await u.message.reply_text("\n".join(lines))
+
+
 async def checkdel(u, c):
     chat = u.effective_chat
     if chat.type == "private":
@@ -1945,7 +1970,7 @@ COMMANDS = {
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
     "reveal": reveal,
-    "stock": stock, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "testdaily": testdaily_cmd, "activity": activity_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "stock": stock, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "checkprivacy": checkprivacy_cmd, "testdaily": testdaily_cmd, "activity": activity_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
