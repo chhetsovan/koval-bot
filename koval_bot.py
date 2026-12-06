@@ -2,7 +2,7 @@
 Koval Bot - Telegram Group Bot (50 commands, protected content)
 Install:  pip install -r requirements.txt
 Run:      BOT_TOKEN=xxxx python koval_bot.py
-Optional: ANTHROPIC_API_KEY=xxxx  (សម្រាប់ /ask, /summary និងជជែកឆ្លាតវៃ)
+Optional: GEMINI_API_KEY=xxxx  (សម្រាប់ /ask, /summary និងជជែកឆ្លាតវៃ)
 """
 import asyncio
 import itertools
@@ -35,8 +35,8 @@ NO_DELETE = {"sendPoll"}   # មិនលុប poll ព្រោះលុបហ
 from khmer_food import FOODS, THAI_FOODS
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-AI_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
-AI_MODEL = os.getenv("AI_MODEL", "claude-sonnet-5-5")
+AI_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")).strip()
+AI_MODEL = os.getenv("AI_MODEL", "gemini-flash-latest")
 FINNHUB_KEY = os.getenv("FINNHUB_KEY", "").strip()
 # ក្រុមដែលអនុញ្ញាតឱ្យប្រើ bot (ដាក់លេខ Chat ID បំបែកដោយក្បៀស)។ ទទេ = អនុញ្ញាតគ្រប់ក្រុម
 TZ = ZoneInfo("Asia/Phnom_Penh")
@@ -81,18 +81,44 @@ async def get_text(url):
         return r.text
 
 
+LAST_AI_ERROR = ""
+
+
 async def ai(prompt, system=SYSTEM):
+    global LAST_AI_ERROR
+    LAST_AI_ERROR = ""
     if not AI_KEY:
+        LAST_AI_ERROR = "GEMINI_API_KEY ទទេ (មិនទាន់កំណត់ក្នុង Variables)"
+        print("[AI]", LAST_AI_ERROR)
         return None
     try:
         async with httpx.AsyncClient(timeout=60) as c:
             r = await c.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"},
-                json={"model": AI_MODEL, "max_tokens": 700, "system": system,
-                      "messages": [{"role": "user", "content": prompt}]})
-            return r.json()["content"][0]["text"]
-    except Exception:
+                f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent",
+                headers={"x-goog-api-key": AI_KEY},
+                json={"systemInstruction": {"parts": [{"text": system}]},
+                      "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                      "generationConfig": {"maxOutputTokens": 2000}})
+        if r.status_code != 200:
+            LAST_AI_ERROR = f"HTTP {r.status_code}: {r.text[:300]}"
+            print("[AI]", LAST_AI_ERROR)
+            return None
+        data = r.json()
+        cands = data.get("candidates") or []
+        if not cands:
+            LAST_AI_ERROR = f"គ្មាន candidates: {str(data)[:300]}"
+            print("[AI]", LAST_AI_ERROR)
+            return None
+        parts = (cands[0].get("content") or {}).get("parts") or []
+        text = "".join(p.get("text", "") for p in parts).strip()
+        if not text:
+            LAST_AI_ERROR = f"ចម្លើយទទេ finishReason={cands[0].get('finishReason')}"
+            print("[AI]", LAST_AI_ERROR)
+            return None
+        return text
+    except Exception as e:
+        LAST_AI_ERROR = repr(e)
+        print("[AI] error:", LAST_AI_ERROR)
         return None
 
 
@@ -593,21 +619,33 @@ async def on_location(u: Update, c: ContextTypes.DEFAULT_TYPE):
             await u.message.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
         return
     if sh and (now - sh).total_seconds() <= 300:
+        map_url = await short_url(f"https://maps.google.com/?q={loc.latitude:.6f},{loc.longitude:.6f}")
         await u.message.reply_text(
-            f"📍 {u.effective_user.first_name} បានចែករំលែកទីតាំង\n"
-            f"កូអរដោនេ: {loc.latitude:.5f}, {loc.longitude:.5f}\n"
-            f"🗺 OpenStreetMap: https://www.openstreetmap.org/?mlat={loc.latitude}&mlon={loc.longitude}#map=16/{loc.latitude}/{loc.longitude}\n"
-            f"🌐 Google Maps: https://www.google.com/maps/search/?api=1&query={loc.latitude},{loc.longitude}",
-            disable_web_page_preview=True)
+            f"📍 ទីតាំងរបស់ {u.effective_user.first_name}\n"
+            f"🗺 ផែនទី៖ {map_url}", disable_web_page_preview=True)
 
 
 async def exchange(u, c):
+    # អត្រាគិតពី ១ ដុល្លារអាមេរិក; API ផ្តល់អត្រាប្រហាក់ប្រហែល និងអាចប្រែប្រួល
+    currencies = [("KHR", "រៀលកម្ពុជា"), ("THB", "បាតថៃ"), ("VND", "ដុងវៀតណាម"),
+                  ("SGD", "ដុល្លារសិង្ហបុរី"), ("LAK", "គីបឡាវ"),
+                  ("MMK", "ចាតមីយ៉ាន់ម៉ា"), ("IDR", "រូពីឥណ្ឌូនេស៊ី")]
     try:
-        r = (await get_json("https://open.er-api.com/v6/latest/USD"))["rates"]
-        lines = [f"1 USD = {r[k]:,.2f} {k}" for k in ("KHR", "THB", "VND", "EUR", "JPY", "CNY", "GBP")]
-        await u.message.reply_text("💱 អត្រាប្តូរប្រាក់\n" + "\n".join(lines))
-    except Exception:
-        await u.message.reply_text("មិនអាចទាញអត្រាប្តូរប្រាក់បានទេ 😢")
+        data = await get_json("https://open.er-api.com/v6/latest/USD")
+        rates = data.get("rates", {})
+        lines = ["💱 អត្រាប្តូរប្រាក់អន្តរជាតិ", "💵 មូលដ្ឋាន៖ ១ ដុល្លារអាមេរិក (USD)", ""]
+        for code, name in currencies:
+            if code in rates:
+                digits = 0 if code in ("KHR", "VND", "LAK", "MMK", "IDR") else 2
+                lines.append(f"• {name} ({code}): {rates[code]:,.{digits}f}")
+            else:
+                lines.append(f"• {name} ({code}): មិនមានទិន្នន័យ")
+        lines += ["", f"🕒 កាលបរិច្ឆេទអត្រា៖ {data.get('time_last_update_utc', 'មិនបញ្ជាក់')}",
+                  "⚠️ អត្រាយោងប៉ុណ្ណោះ។ អត្រាប្តូរតាមធនាគារ និងហាងអាចខុសគ្នា។"]
+        await u.message.reply_text("\n".join(lines))
+    except Exception as e:
+        print(f"[ប្តូរប្រាក់] {e!r}")
+        await u.message.reply_text("មិនអាចទាញអត្រាប្តូរប្រាក់បានទេ 😢 សូមសាកម្ដងទៀតពេលក្រោយ។")
 
 
 TAEL_GRAM = 37.8          # 1 តម្លឹង ≈ 37.8 ក្រាម (ប្រហែលស្តង់ដារ tael) - អាចកែបាន
@@ -699,11 +737,91 @@ async def today(u, c):
         await u.message.reply_text("មិនអាចទាញប្រវត្តិសាស្ត្របានទេ 😢")
 
 
+HOLIDAY_DETAILS = {
+    "New Year's Day": "ទិវាចូលឆ្នាំសកល៖ ថ្ងៃចាប់ផ្តើមឆ្នាំថ្មីតាមប្រតិទិនសកល។",
+    "Victory over Genocide Day": "ទិវាជ័យជម្នះលើរបបប្រល័យពូជសាសន៍៖ រំឭកការបញ្ចប់របបខ្មែរក្រហម។",
+    "International Women's Day": "ទិវានារីអន្តរជាតិ៖ លើកកម្ពស់សិទ្ធិ សមភាព និងសមិទ្ធផលរបស់ស្ត្រី។",
+    "Khmer New Year": "ពិធីបុណ្យចូលឆ្នាំថ្មីប្រពៃណីជាតិ៖ ពិធីបុណ្យធំប្រចាំឆ្នាំរបស់ប្រជាជនខ្មែរ។",
+    "Labour Day": "ទិវាពលកម្មអន្តរជាតិ៖ រំឭកពីសិទ្ធិ និងសមិទ្ធផលរបស់កម្មករ។",
+    "Visak Bochea": "ពិធីបុណ្យវិសាខបូជា៖ រំឭកព្រះពុទ្ធប្រសូត ត្រាស់ដឹង និងបរិនិព្វាន។",
+    "Royal Plowing Ceremony": "ព្រះរាជពិធីច្រត់ព្រះនង្គ័ល៖ ពិធីប្រពៃណីទាក់ទងនឹងការចាប់ផ្តើមរដូវធ្វើស្រែ។",
+    "Queen Mother's Birthday": "ព្រះរាជពិធីចម្រើនព្រះជន្មព្រះមហាក្សត្រីមាតា។",
+    "Constitution Day": "ទិវាប្រកាសរដ្ឋធម្មនុញ្ញ៖ រំឭកការប្រកាសប្រើរដ្ឋធម្មនុញ្ញកម្ពុជា។",
+    "Pchum Ben": "ពិធីបុណ្យភ្ជុំបិណ្ឌ៖ ប្រពៃណីឧទ្ទិសកុសលជូនដល់បុព្វការីជន។",
+    "Commemoration Day of King's Father": "ទិវាគោរពព្រះវិញ្ញាណក្ខន្ធព្រះបរមរតនកោដ្ឋ។",
+    "Coronation Day of the King": "ព្រះរាជពិធីគ្រងរាជ្យ៖ រំឭកព្រះរាជពិធីឡើងគ្រងរាជសម្បត្តិ។",
+    "Independence Day": "ទិវាបុណ្យឯករាជ្យជាតិ៖ រំឭកឯករាជ្យភាពរបស់កម្ពុជា។",
+    "Water Festival": "ព្រះរាជពិធីបុណ្យអុំទូក បណ្ដែតប្រទីប និងសំពះព្រះខែ។",
+    "International Human Rights Day": "ទិវាសិទ្ធិមនុស្សអន្តរជាតិ៖ រំឭកសិទ្ធិ និងសេចក្តីថ្លៃថ្នូររបស់មនុស្សគ្រប់រូប។",
+}
+
 async def holiday(u, c):
-    n = dt.datetime.now(TZ)
-    up = sorted((k, v) for k, v in HOLIDAYS_KH.items() if k >= n.strftime("%m-%d"))
-    up = up[:3] or sorted(HOLIDAYS_KH.items())[:3]
-    await u.message.reply_text("🎌 ថ្ងៃបុណ្យជិតមកដល់\n" + "\n".join(f"• {k}: {v}" for k, v in up))
+    year = dt.datetime.now(TZ).year
+    if c.args:
+        try:
+            year = int(c.args[0].translate(KH_ASCII_DIGITS))
+            if not 2000 <= year <= 2100:
+                raise ValueError
+        except ValueError:
+            return await u.message.reply_text("ប្រើ៖ /holiday ឬ /holiday ២០២៧ (ឆ្នាំ គ.ស. 2000–2100)")
+    try:
+        # ប្រើប្រតិទិនថ្ងៃឈប់សម្រាកកម្ពុជា Google Calendar ជំនួស API ដែលមិនមានទិន្នន័យ KH
+        ics_url = "https://calendar.google.com/calendar/ical/en.kh%23holiday%40group.v.calendar.google.com/public/basic.ics"
+        raw = await get_text(ics_url)
+        events, current = [], None
+        for line in raw.replace("\r\n ", "").replace("\n ", "").splitlines():
+            if line == "BEGIN:VEVENT":
+                current = {}
+            elif line == "END:VEVENT" and current is not None:
+                events.append(current)
+                current = None
+            elif current is not None and ":" in line:
+                key, value = line.split(":", 1)
+                key = key.split(";", 1)[0]
+                if key in ("DTSTART", "SUMMARY", "DESCRIPTION", "RRULE"):
+                    current[key] = value.strip()
+        holidays = []
+        for event in events:
+            start_date = event.get("DTSTART", "")
+            if len(start_date) < 8 or not start_date[:8].isdigit():
+                continue
+            base = dt.date(int(start_date[:4]), int(start_date[4:6]), int(start_date[6:8]))
+            rrule = event.get("RRULE", "")
+            years = [year] if "FREQ=YEARLY" in rrule and year >= base.year else ([base.year] if base.year == year else [])
+            for y in years:
+                try:
+                    date = base.replace(year=y)
+                except ValueError:
+                    continue
+                if date.year == year:
+                    holidays.append((date, event.get("SUMMARY", "ថ្ងៃឈប់សម្រាក"), event.get("DESCRIPTION", "")))
+        holidays.sort(key=lambda x: x[0])
+        if not holidays:
+            raise ValueError("មិនមានថ្ងៃឈប់សម្រាកក្នុងប្រតិទិន")
+        today = dt.datetime.now(TZ).date()
+        lines = [f"🎌 ថ្ងៃឈប់សម្រាកនៅកម្ពុជា ឆ្នាំ {kh_num(year)}", "📅 រៀបតាមកាលបរិច្ឆេទពីប្រតិទិនថ្ងៃឈប់សម្រាក", ""]
+        for date, name, description in holidays:
+            detail = next((v for k, v in HOLIDAY_DETAILS.items() if k.lower() in name.lower()),
+                          description or "ថ្ងៃបុណ្យ ឬថ្ងៃរំឭកតាមប្រតិទិនកម្ពុជា។")
+            status = " ⬅️ ថ្ងៃនេះ" if date == today else (" (កន្លងផុត)" if date < today else "")
+            lines.append(f"📌 {kh_num(date.day)}-{kh_num(date.month)}-{kh_num(date.year)} · ថ្ងៃ{KH_DAYS[date.weekday()]}{status}")
+            display_name = name if re.search(r"[\u1780-\u17ff]", name) else await to_km(name)
+            if detail and not re.search(r"[\u1780-\u17ff]", detail):
+                detail = await to_km(detail)
+            lines.append(f"• {display_name}")
+            lines.append(f"ℹ️ {detail}\n")
+        lines.append("⚠️ ប្រតិទិនអនឡាញអាចមានភាពខុសគ្នា។ សូមផ្ទៀងផ្ទាត់ជាមួយប្រកាសថ្ងៃឈប់សម្រាកផ្លូវការរបស់រាជរដ្ឋាភិបាលកម្ពុជា។")
+        await u.message.reply_text("\n".join(lines)[:4000])
+    except Exception as e:
+        print(f"[ថ្ងៃឈប់សម្រាក] {e!r}")
+        fixed = sorted(HOLIDAYS_KH.items())
+        lines = [f"🎌 ថ្ងៃបុណ្យសំខាន់ៗនៅកម្ពុជា ({kh_num(year)})", ""]
+        for md, name in fixed:
+            month, day = map(int, md.split("-"))
+            date = dt.date(year, month, day)
+            lines.append(f"• {kh_num(day)}-{kh_num(month)}-{kh_num(year)} — {name}")
+        lines += ["", "⚠️ មិនអាចទាញប្រតិទិនពេញលេញបានទេ។ បញ្ជីនេះមានតែថ្ងៃបុណ្យកាលបរិច្ឆេទថេរដែលបានកំណត់ក្នុងកម្មវិធី។"]
+        await u.message.reply_text("\n".join(lines))
 
 
 async def trend(u, c):
@@ -1064,14 +1182,18 @@ async def search(u, c):
 
 async def ask(u, c):
     q = args_text(c) or (u.message.reply_to_message.text if u.message.reply_to_message else "")
-    g = "https://www.google.com/search?q=" + url_quote(q or "")
     if not q:
-        return await u.message.reply_text(f"ប្រើ៖ /ask <សំណួរ>\n🌐 ស្វែងរកក្នុង Google: https://www.google.com",
+        link = await short_url("https://www.google.com/")
+        return await u.message.reply_text(f"ប្រើ៖ /ask សំណួររបស់អ្នក\n🔎 Google៖ {link}",
                                           disable_web_page_preview=True)
     await u.effective_chat.send_action("typing")
     r = await ai(q)
-    body = r or "🤖 មិនមានការតភ្ជាប់ AI ទេ សូមប្រើតំណ Google ខាងក្រោម។"
-    await u.message.reply_text(f"💬 {body}\n\n🌐 ស្វែងរកបន្ថែមក្នុង Google: {g}", disable_web_page_preview=True)
+    if r:
+        await u.message.reply_text(f"💬 {r}")
+    else:
+        link = await short_url("https://www.google.com/search?q=" + url_quote(q))
+        await u.message.reply_text(f"🤖 មិនអាចទទួលចម្លើយពី AI បានទេ។\n🔎 ស្វែងរក៖ {link}",
+                                   disable_web_page_preview=True)
 
 
 # ---------------------------------------------------------------- [5] group mgmt
@@ -1315,6 +1437,7 @@ KH_MONTHS = ["មករា", "កុម្ភៈ", "មីនា", "មេសា
              "កក្កដា", "សីហា", "កញ្ញា", "តុលា", "វិច្ឆិកា", "ធ្នូ"]
 KH_DAYS = ["ចន្ទ", "អង្គារ", "ពុធ", "ព្រហស្បតិ៍", "សុក្រ", "សៅរ៍", "អាទិត្យ"]
 KH_DIGITS = str.maketrans("0123456789", "០១២៣៤៥៦៧៨៩")
+KH_ASCII_DIGITS = str.maketrans("០១២៣៤៥៦៧៨៩", "0123456789")
 
 
 def kh_num(n):
@@ -1356,16 +1479,27 @@ async def calendar_cmd(u, c):
     else:
         d = dt.datetime.now(TZ).date()
     moon = lunar_text(dt.datetime.combine(d, dt.time(12), TZ).astimezone(dt.timezone.utc))
-    lines = ["🗓 ប្រតិទិនខ្មែរ (គ្រិស្តសករាជ & ពុទ្ធសករាជ)", "", kh_date_text(d),
-             f"🌙 ចន្ទគតិ (ប្រហាក់ប្រហែល): {moon}"]
-    nxt = dt.date(d.year, 4, 13)
-    if nxt < d:
-        nxt = dt.date(d.year + 1, 4, 13)
-    left = (nxt - d).days
-    lines.append("")
-    lines.append("🎊 ថ្ងៃចូលឆ្នាំខ្មែរ!" if left == 0 else
-                 f"🎊 នៅសល់ {kh_num(left)} ថ្ងៃទៀតដល់ថ្ងៃចូលឆ្នាំខ្មែរ (១៣ មេសា)")
-    lines.append("\n⚠️ ចន្ទគតិគណនាតាមវដ្តព្រះចន្ទ អាចខុសពីប្រតិទិនផ្លូវការ ១ ថ្ងៃ")
+    day_names = ["ចន្ទ", "អង្គារ", "ពុធ", "ព្រហស្បតិ៍", "សុក្រ", "សៅរ៍", "អាទិត្យ"]
+    iso = d.isocalendar()
+    year_start = dt.date(d.year, 1, 1)
+    year_end = dt.date(d.year, 12, 31)
+    next_new_year = dt.date(d.year, 4, 13)
+    if next_new_year < d:
+        next_new_year = dt.date(d.year + 1, 4, 13)
+    holiday_name = HOLIDAYS_KH.get(d.strftime("%m-%d"))
+    lines = ["🗓 ប្រតិទិនប្រចាំថ្ងៃ", "━━━━━━━━━━━━━━",
+             f"📅 ថ្ងៃ{day_names[d.weekday()]} ទី{kh_num(d.day)} ខែ{KH_MONTHS[d.month-1]} ឆ្នាំ{kh_num(d.year)}",
+             f"🪷 ពុទ្ធសករាជ៖ {kh_num(d.year + 543)}", f"🌙 ចន្ទគតិ (ប្រហាក់ប្រហែល)៖ {moon}",
+             "", "📊 ព័ត៌មានប្រតិទិន", f"• ថ្ងៃទី {kh_num(d.timetuple().tm_yday)} នៃឆ្នាំ",
+             f"• សប្តាហ៍ទី {kh_num(iso.week)} នៃឆ្នាំ", f"• ត្រីមាសទី {kh_num((d.month-1)//3+1)}",
+             f"• ចំនួនថ្ងៃក្នុងខែ៖ {kh_num((dt.date(d.year + (d.month==12), 1 if d.month==12 else d.month+1, 1)-dt.timedelta(days=1)).day)}",
+             f"• នៅសល់ {kh_num((year_end-d).days)} ថ្ងៃដល់ចប់ឆ្នាំ"]
+    if holiday_name:
+        lines += ["", f"🎉 ថ្ងៃបុណ្យ៖ {holiday_name}"]
+    lines += ["", "🎊 ពិធីបុណ្យចូលឆ្នាំខ្មែរ", ("ថ្ងៃនេះចំថ្ងៃទី ១៣ មេសា" if d == next_new_year else
+              f"នៅសល់ {kh_num((next_new_year-d).days)} ថ្ងៃទៀតដល់ថ្ងៃទី ១៣ មេសា {next_new_year.year}"),
+              "", "📌 គន្លឹះ៖ /calendar 15-04-2027 ដើម្បីមើលថ្ងៃផ្សេង"]
+    lines.append("⚠️ ចន្ទគតិគណនាតាមវដ្តព្រះចន្ទ ដូច្នេះអាចខុសពីប្រតិទិនខ្មែរផ្លូវការ ១ ថ្ងៃ ឬច្រើនជាងនេះ។")
     await u.message.reply_text("\n".join(lines))
 
 
@@ -1406,74 +1540,97 @@ async def food_cmd(u, c):
 
 
 # ---------------------------------------------------------------- [14] health
-HEALTH_NOTE = "⚠️ ព័ត៌មានទូទៅ មិនជំនួសការពិគ្រោះវេជ្ជបណ្ឌិតទេ"
+HEALTH_NOTE = "⚠️ ព័ត៌មានទូទៅសម្រាប់ការអប់រំ មិនជំនួសការពិនិត្យ ឬការណែនាំពីគ្រូពេទ្យទេ។"
 EXERCISE_TIPS = [
-    "🚶 ដើរលឿន 30 នាទី រាល់ថ្ងៃ ជួយបេះដូង និងសម្ពាធឈាម",
-    "🧘 លាតសន្ធឹងសាច់ដុំ 5–10 នាទី មុន និងក្រោយការហាត់",
-    "🏋️ ហាត់ទម្ងន់ខ្លួនឯង (Push-up, Squat) 2–3 ដងក្នុងមួយសប្តាហ៍",
-    "🚴 ជិះកង់ ឬហែលទឹក ជាកីឡាដែលស្រាលសម្រាប់សន្លាក់",
-    "😴 គេងឱ្យបាន 7–8 ម៉ោងក្នុងមួយយប់ ជួយការងើបសាច់ដុំ",
-    "💧 ផឹកទឹកឱ្យគ្រប់គ្រាន់ ជាពិសេសពេលហាត់",
-    "📈 បង្កើនកម្រិតហាត់បន្តិចម្តងៗ កុំធ្វើច្រើនពេកភ្លាមៗ",
-    "🤸 ហាត់ភាពបត់បែន (Yoga, លាតសន្ធឹង) ជាប្រចាំ",
+    "🚶 ដើរលឿន ៣០ នាទីក្នុងមួយថ្ងៃ ឬបែងចែកជា ១០ នាទី ៣ ដង។",
+    "🏃 គោលដៅសកម្មភាពកម្រិតមធ្យម ១៥០–៣០០ នាទីក្នុងមួយសប្តាហ៍។",
+    "🏋️ ហាត់កម្លាំងសាច់ដុំយ៉ាងតិច ២ ថ្ងៃក្នុងមួយសប្តាហ៍ ដូចជា Squat, Push-up និង Plank។",
+    "🚴 ជិះកង់ ហែលទឹក ឬដើរលឿន ជាជម្រើសសម្រាប់បេះដូង និងសួត។",
+    "🧘 កម្តៅសាច់ដុំ ៥–១០ នាទីមុនហាត់ និងបន្ថយល្បឿនក្រោយហាត់។",
+    "💧 ផឹកទឹកជាប្រចាំ និងបន្ថែមទឹកតាមការបាត់បង់ញើស។",
+    "📈 បង្កើនរយៈពេល ឬកម្រិតហាត់បន្តិចម្តងៗ កុំបង្ខំរាងកាយភ្លាមៗ។",
+    "😴 គេងឱ្យបាន ៧–៩ ម៉ោង និងទុកពេលសម្រាកសាច់ដុំ។",
+    "🪑 បើអង្គុយយូរ ចូរក្រោកដើរ ឬលាតសន្ធឹងរៀងរាល់ ៣០–៦០ នាទី។",
+    "❤️ បើឈឺទ្រូង វិលមុខខ្លាំង ឬដង្ហើមខ្លីខុសធម្មតា ត្រូវបញ្ឈប់ការហាត់ និងស្វែងរកជំនួយវេជ្ជសាស្ត្រ។",
 ]
 DIET_TIPS = [
-    "🥬 បរិភោគបន្លែ និងផ្លែឈើជាច្រើនប្រភេទ រាល់ថ្ងៃ",
-    "🐟 ជ្រើសប្រភពប្រូតេអ៊ីនដូចជាត្រី ស៊ុត សណ្តែក ជាជាងសាច់ក្រហម",
-    "🍚 ជ្រើសអង្ករត្រកូលបំពេញ (ឬអង្ករ/ធញ្ញជាតិពេញ) ជំនួសអង្ករសធ្លាយ",
-    "🥛 ជ្រើសទឹកដោះគោ ឬ ទឹកដោះគោដែលគ្មានខ្លាញ់ ក្នុងកម្រិតសមរម្យ",
-    "🧂 កាត់បន្ថយអំបិល ស្ករ និងអាហារចៀនឆ្អិន",
-    "🥣 បរិភោគអាហារឱ្យបានទៀងទាត់ កុំដោះស្រាយដោយការអត់ឃ្លានយូរ",
-    "💧 ផឹកទឹកជាទៀងទាត់ ជាជាងភេសជ្ជៈផ្អែម",
-    "🍽 បែងចែកចានឱ្យមានបន្លែ ប្រូតេអ៊ីន និងកាបូអ៊ីដ្រាតគ្រប់គ្រាន់",
+    "🥬 បំពេញចានប្រហែលពាក់កណ្តាលដោយបន្លែ និងផ្លែឈើចម្រុះពណ៌។",
+    "🐟 បញ្ចូលប្រូតេអ៊ីនពីត្រី ស៊ុត សាច់គ្មានខ្លាញ់ សណ្តែក ឬតៅហ៊ូ។",
+    "🍚 ជ្រើសធញ្ញជាតិមិនសូវកែច្នៃ ដូចជាអង្ករសម្រូប និងដំឡូងក្នុងបរិមាណសមរម្យ។",
+    "🥜 ជ្រើសខ្លាញ់ល្អពីគ្រាប់ធញ្ញជាតិ គ្រាប់សណ្តែក និងប្រេងរុក្ខជាតិ។",
+    "🧂 កាត់បន្ថយអំបិល ទឹកត្រី និងអាហារកែច្នៃដែលមានសូដ្យូមខ្ពស់។",
+    "🥤 កាត់បន្ថយភេសជ្ជៈផ្អែម និងផឹកទឹកស្អាតជាចម្បង។",
+    "🍟 កំណត់អាហារចៀន ផ្អែម និងអាហាររហ័ស មិនចាំបាច់ហាមទាំងស្រុងទេ។",
+    "⏰ បរិភោគទៀងទាត់ ស្តាប់សញ្ញាឃ្លាន និងឆ្អែតរបស់រាងកាយ។",
+    "🧼 លាងដៃ និងរក្សាអាហារឱ្យស្អាត ដើម្បីបន្ថយហានិភ័យពុលអាហារ។",
+    "🥛 ជ្រើសទឹកដោះគោ ឬប្រភពកាល់ស្យូមសមស្របតាមតម្រូវការរបស់ខ្លួន។",
 ]
-HEALTHY_KH_FOODS = ["ត្រីស្ទឹង និងត្រីដែលអាំង ឬ អាំងឆ្អិន", "បន្លែស្លឹកដូចជា ស្ពៃ ត្រកួន ម្រះ",
-                    "ស៊ុប ម្ជូរ និងសម្លឆ្អិនដោយមិនប្រើខ្លាញ់ច្រើន", "សណ្តែក និងដំឡូងជ្វា ដំឡូងកែវ",
-                    "ផ្លែឈើស្រស់ដូចជា ល្វា ស្វាយ ចេកឆ្អិន"]
-
+HEALTHY_KH_FOODS = ["ត្រីស្ទឹង ឬត្រីអាំង/ស្ងោរ", "សម្លម្ជូរ និងសម្លបន្លែដែលប្រើប្រេងតិច",
+                    "ស្ពៃ ត្រកួន ត្រឡាច ល្ពៅ និងបន្លែតាមរដូវ", "ស៊ុត សណ្តែក និងតៅហ៊ូ",
+                    "ចេក ល្ហុង ក្រូច និងផ្លែឈើស្រស់តាមរដូវ", "ដំឡូងជ្វា និងអង្ករសម្រូប"]
 
 async def health_menu(u, c):
     await u.message.reply_text(
-        "🩺 ការថែទាំសុខភាព\n"
-        "/exercise – គន្លឹះលំហាត់ប្រាណ\n"
-        "/diet – គន្លឹះរបបអាហារ\n"
-        "/bmr ភេទ អាយុ កម្ពស់(cm) ទម្ងន់(kg) – គណនា BMR\n"
-        "  ឧ. /bmr ប្រុស 25 170 65\n\n" + HEALTH_NOTE)
-
+        "🩺 មជ្ឈមណ្ឌលព័ត៌មានសុខភាព\n\n"
+        "🏃 /exercise — ការហាត់ប្រាណ ការកម្តៅសាច់ដុំ និងការសម្រាក\n"
+        "🥗 /diet — អាហារូបត្ថម្ភ ការរៀបចំចានអាហារ និងម្ហូបខ្មែរ\n"
+        "🔥 /bmr ភេទ អាយុ កម្ពស់ ទម្ងន់ — គណនា BMR, BMI និងកាឡូរីប្រើប្រាស់ប្រចាំថ្ងៃ\n"
+        "ឧទាហរណ៍៖ /bmr ប្រុស ២៥ ១៧០ ៦៥\n\n"
+        "📌 BMR គឺថាមពលដែលរាងកាយប្រើពេលសម្រាក។ BMI គ្រាន់តែជាសូចនាករបឋម មិនមែនរោគវិនិច្ឆ័យទេ។\n\n" + HEALTH_NOTE)
 
 async def exercise(u, c):
-    tips = random.sample(EXERCISE_TIPS, 4)
-    await u.message.reply_text("🏃 គន្លឹះលំហាត់ប្រាណ\n\n" + "\n".join(tips) + "\n\n" + HEALTH_NOTE)
-
+    lines = ["🏃 មគ្គុទ្ទេសក៍លំហាត់ប្រាណ", "", "🎯 គោលដៅសម្រាប់មនុស្សពេញវ័យ៖"]
+    lines += ["• សកម្មភាពមធ្យម ១៥០–៣០០ នាទី/សប្តាហ៍ ឬសកម្មភាពខ្លាំង ៧៥–១៥០ នាទី។",
+              "• ហាត់ពង្រឹងសាច់ដុំយ៉ាងតិច ២ ថ្ងៃ/សប្តាហ៍។", "", "💡 គន្លឹះអនុវត្ត៖"]
+    lines += [f"{i}. {tip}" for i, tip in enumerate(EXERCISE_TIPS, 1)]
+    lines += ["", "🗓 គំរូកាលវិភាគសាមញ្ញ៖", "• ចន្ទ/ពុធ/សុក្រ៖ ដើរលឿន ៣០ នាទី",
+              "• អង្គារ/សៅរ៍៖ ហាត់កម្លាំង ២០–៣០ នាទី", "• ព្រហស្បតិ៍/អាទិត្យ៖ លាតសន្ធឹង ឬសម្រាកតាមសមត្ថភាព", "", HEALTH_NOTE]
+    await u.message.reply_text("\n".join(lines))
 
 async def diet(u, c):
-    await u.message.reply_text("🥗 គន្លឹះរបបអាហារ\n\n" + "\n".join(DIET_TIPS)
-                               + "\n\n🍲 ម្ហូបសុខភាពខ្មែរ៖\n" + "\n".join(f"• {x}" for x in HEALTHY_KH_FOODS)
-                               + "\n\n" + HEALTH_NOTE)
-
+    lines = ["🥗 មគ្គុទ្ទេសក៍អាហារូបត្ថម្ភ", "", "🍽 របៀបរៀបចំចានអាហារ៖",
+             "• ½ ចាន៖ បន្លែ និងផ្លែឈើ", "• ¼ ចាន៖ ប្រូតេអ៊ីន ដូចជា ត្រី ស៊ុត សណ្តែក",
+             "• ¼ ចាន៖ បាយ ដំឡូង ឬធញ្ញជាតិ", "• បន្ថែមទឹកស្អាត និងខ្លាញ់ល្អក្នុងកម្រិតសមរម្យ", "", "💡 គន្លឹះប្រចាំថ្ងៃ៖"]
+    lines += [f"{i}. {tip}" for i, tip in enumerate(DIET_TIPS, 1)]
+    lines += ["", "🍲 ជម្រើសម្ហូបខ្មែរដែលអាចរៀបចំឱ្យមានតុល្យភាព៖"]
+    lines += [f"• {x}" for x in HEALTHY_KH_FOODS]
+    lines += ["", "📌 តម្រូវការអាហារខុសគ្នាតាមអាយុ សកម្មភាព និងស្ថានភាពសុខភាព។", HEALTH_NOTE]
+    await u.message.reply_text("\n".join(lines))
 
 async def bmr(u, c):
     if u.effective_chat.type != "private":
-        return await u.message.reply_text("🔒 សូមប្រើ /bmr ក្នុងការជជែកផ្ទាល់ជាមួយខ្ញុំ (private) ដើម្បីការពារព័ត៌មានផ្ទាល់ខ្លួន")
+        return await u.message.reply_text("🔒 សូមប្រើ /bmr ក្នុងការជជែកផ្ទាល់ជាមួយខ្ញុំ ដើម្បីការពារព័ត៌មានផ្ទាល់ខ្លួន។")
     if len(c.args) != 4:
-        return await u.message.reply_text("ប្រើ៖ /bmr ភេទ អាយុ កម្ពស់(cm) ទម្ងន់(kg)\nឧ. /bmr ប្រុស 25 170 65")
+        return await u.message.reply_text("ប្រើ៖ /bmr ភេទ អាយុ កម្ពស់(cm) ទម្ងន់(kg)\nឧ. /bmr ប្រុស ២៥ ១៧០ ៦៥")
     sex, age, h, w = c.args[0].lower(), c.args[1], c.args[2], c.args[3]
     if sex in ("ប្រុស", "m", "male"):
         male = True
     elif sex in ("ស្រី", "f", "female"):
         male = False
     else:
-        return await u.message.reply_text("ភេទត្រូវជា ប្រុស ឬ ស្រី")
+        return await u.message.reply_text("ភេទត្រូវជា ប្រុស ឬ ស្រី។")
     try:
-        age, h, w = int(age), float(h), float(w)
-    except ValueError:
-        return await u.message.reply_text("អាយុ កម្ពស់ និងទម្ងន់ត្រូវជាលេខ")
-    if not (10 <= age <= 100 and 100 <= h <= 250 and 30 <= w <= 300):
-        return await u.message.reply_text("តម្លៃមិនស្ថិតក្នុងជួរសមស្រប (អាយុ 10–100, កម្ពស់ 100–250, ទម្ងន់ 30–300)")
-    val = 10 * w + 6.25 * h - 5 * age + (5 if male else -161)
-    await u.message.reply_text(
-        f"🔥 BMR (កាឡូរីដែលរាងកាយប្រើពេលសម្រាក): ~{val:,.0f} kcal/ថ្ងៃ\n"
-        "(គណនាតាមរូបមន្ត Mifflin-St Jeor)\n\n" + HEALTH_NOTE)
+        age, h, w = int(age.translate(KH_ASCII_DIGITS)), float(h.translate(KH_ASCII_DIGITS)), float(w.translate(KH_ASCII_DIGITS))
+    except (ValueError, AttributeError):
+        return await u.message.reply_text("អាយុ កម្ពស់ និងទម្ងន់ត្រូវជាលេខ។")
+    if not (18 <= age <= 100 and 100 <= h <= 250 and 30 <= w <= 300):
+        return await u.message.reply_text("សម្រាប់ការគណនានេះ សូមបញ្ចូលអាយុ ១៨–១០០ ឆ្នាំ កម្ពស់ ១០០–២៥០ សម. និងទម្ងន់ ៣០–៣០០ គីឡូក្រាម។")
+    bmr_value = 10 * w + 6.25 * h - 5 * age + (5 if male else -161)
+    bmi = w / ((h / 100) ** 2)
+    factors = [("មិនសូវហាត់ប្រាណ", 1.2), ("សកម្មភាពស្រាល ១–៣ ថ្ងៃ/សប្តាហ៍", 1.375),
+               ("សកម្មភាពមធ្យម ៣–៥ ថ្ងៃ/សប្តាហ៍", 1.55), ("សកម្មភាពខ្លាំង ៦–៧ ថ្ងៃ/សប្តាហ៍", 1.725)]
+    tdee = bmr_value * 1.2
+    bmi_label = "ទម្ងន់ទាប" if bmi < 18.5 else ("ជួរទម្ងន់ធម្មតា" if bmi < 25 else ("លើសទម្ងន់" if bmi < 30 else "ធាត់តាមសន្ទស្សន៍ BMI"))
+    lines = ["📊 លទ្ធផលគណនាសុខភាព", "━━━━━━━━━━━━━━",
+             f"👤 ភេទ៖ {'ប្រុស' if male else 'ស្រី'} | អាយុ៖ {kh_num(age)} ឆ្នាំ",
+             f"📏 កម្ពស់៖ {kh_num(h)} សម. | ⚖️ ទម្ងន់៖ {kh_num(w)} គីឡូក្រាម", "",
+             f"🔥 BMR៖ {bmr_value:,.0f} kcal/ថ្ងៃ", "ថាមពលប្រើប្រាស់ពេលសម្រាក",
+             f"⚖️ BMI៖ {bmi:.1f} — {bmi_label}", "សម្រាប់មនុស្សពេញវ័យប៉ុណ្ណោះ និងមិនមែនជារោគវិនិច្ឆ័យ។", "",
+             "🍚 កាឡូរីថែរក្សាទម្ងន់ប្រហាក់ប្រហែលតាមសកម្មភាព៖"]
+    lines += [f"• {name}៖ {bmr_value * factor:,.0f} kcal/ថ្ងៃ" for name, factor in factors]
+    lines += ["", f"📌 បើមិនសូវហាត់ប្រាណ ការប៉ាន់ស្មាន TDEE គឺប្រហែល {tdee:,.0f} kcal/ថ្ងៃ។",
+              "កាឡូរីពិតប្រាកដអាចខុសគ្នាតាមសាច់ដុំ សុខភាព និងសកម្មភាពប្រចាំថ្ងៃ។", "", HEALTH_NOTE]
+    await u.message.reply_text("\n".join(lines))
 
 
 FOREX_GLOSSARY = [
