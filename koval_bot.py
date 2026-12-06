@@ -2,7 +2,7 @@
 Koval Bot - Telegram Group Bot (50 commands, protected content)
 Install:  pip install -r requirements.txt
 Run:      BOT_TOKEN=xxxx python koval_bot.py
-Optional: GEMINI_API_KEY=xxxx  (សម្រាប់ /ask, /summary និងជជែកឆ្លាតវៃ)
+Optional: ANTHROPIC_API_KEY=xxxx  (សម្រាប់ /ask, /summary និងជជែកឆ្លាតវៃ)
 """
 import asyncio
 import itertools
@@ -35,8 +35,8 @@ NO_DELETE = {"sendPoll"}   # មិនលុប poll ព្រោះលុបហ
 from khmer_food import FOODS, THAI_FOODS
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
-AI_KEY = (os.getenv("GEMINI_API_KEY") or os.getenv("ANTHROPIC_API_KEY", "")).strip()
-AI_MODEL = os.getenv("AI_MODEL", "gemini-2.5-flash")
+AI_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+AI_MODEL = os.getenv("AI_MODEL", "claude-sonnet-5-5")
 FINNHUB_KEY = os.getenv("FINNHUB_KEY", "").strip()
 # ក្រុមដែលអនុញ្ញាតឱ្យប្រើ bot (ដាក់លេខ Chat ID បំបែកដោយក្បៀស)។ ទទេ = អនុញ្ញាតគ្រប់ក្រុម
 TZ = ZoneInfo("Asia/Phnom_Penh")
@@ -87,14 +87,12 @@ async def ai(prompt, system=SYSTEM):
     try:
         async with httpx.AsyncClient(timeout=60) as c:
             r = await c.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent",
-                headers={"x-goog-api-key": AI_KEY},
-                json={"systemInstruction": {"parts": [{"text": system}]},
-                      "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                      "generationConfig": {"maxOutputTokens": 700}})
-            return r.json()["candidates"][0]["content"]["parts"][0]["text"]
-    except Exception as e:
-        print(f"[AI] error: {e!r}")
+                "https://api.anthropic.com/v1/messages",
+                headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"},
+                json={"model": AI_MODEL, "max_tokens": 700, "system": system,
+                      "messages": [{"role": "user", "content": prompt}]})
+            return r.json()["content"][0]["text"]
+    except Exception:
         return None
 
 
