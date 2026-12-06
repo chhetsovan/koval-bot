@@ -1112,6 +1112,26 @@ async def search(u, c):
     await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
 
 
+def friendly_ai_error(msg):
+    """បំលែងសារបច្ចេកទេសវែងៗ ឱ្យខ្លី និងយល់ងាយ"""
+    if not msg:
+        return msg
+    low = msg.lower()
+    if "429" in msg or "quota" in low or "rate limit" in low or "rate_limit" in low:
+        return "ប្រើលើសកំណត់ (quota) ហើយ សូមរង់ចាំបន្តិច ឬបន្ថែម billing"
+    if "401" in msg or "403" in msg or "api key not valid" in low or "invalid x-api-key" in low or "permission" in low:
+        return "API key មិនត្រឹមត្រូវ ឬមិនមានសិទ្ធិប្រើ សូមពិនិត្យ Variables"
+    if "404" in msg or "not found" in low:
+        return "ឈ្មោះ model មិនត្រឹមត្រូវ សូមពិនិត្យ AI_MODEL"
+    if "credit balance" in low or "billing" in low:
+        return "គណនីអស់ balance សូមបញ្ចូល credit ឬ billing"
+    if "timeout" in low or "connect" in low:
+        return "ការភ្ជាប់យឺត ឬអស់ពេល សូមសាកល្បងម្តងទៀត"
+    if "មិនទាន់កំណត់" in msg:
+        return msg
+    return "បញ្ហាបច្ចេកទេសមិនស្គាល់ សូមសាកល្បងម្តងទៀត"
+
+
 async def ask(u, c):
     q = args_text(c) or (u.message.reply_to_message.text if u.message.reply_to_message else "")
     if not q:
@@ -1122,7 +1142,7 @@ async def ask(u, c):
     if r:
         body = f"💬 {r}\n\n🔎 {link}"
     else:
-        why = f"\n🛠 មូលហេតុ៖ {LAST_AI_ERROR}" if LAST_AI_ERROR else ""
+        why = f"\n🛠 មូលហេតុ៖ {friendly_ai_error(LAST_AI_ERROR)}" if LAST_AI_ERROR else ""
         body = f"🤖 មិនមានការតភ្ជាប់ AI ទេ{why}\n\n🔎 {link}"
     await u.message.reply_text(fit(body), disable_web_page_preview=True)
 
@@ -1252,7 +1272,20 @@ async def build_daily(chat_id):
     b = BLESSINGS[doy % len(BLESSINGS)]
     parts = [g, "សូមស្វាគមន៍សមាជិកទាំងអស់ 🎉 " + b, "", "💬 " + random.choice(QUOTES)]
     try:
-        parts.append("\n" + await weather_text())
+        today = dt.datetime.now(TZ).date()
+        label, emoji, phase, sil, _ = lunar_at(today)
+        animal_sak, be = khmer_year_text(today)
+        cal_lines = [f"🗓 {kh_date_text(today).splitlines()[0]}", f"{animal_sak} • {be}",
+                     f"{emoji} ចន្ទគតិ៖ {label}"]
+        h = holiday_on(today)
+        if h:
+            cal_lines.append(f"🎌 ថ្ងៃនេះជាថ្ងៃឈប់សម្រាក៖ {HOLIDAY_INFO[h['key']][0]}")
+        else:
+            nh = upcoming_holiday(today)
+            if nh:
+                cal_lines.append(f"⏭ បុណ្យបន្ទាប់៖ {HOLIDAY_INFO[nh['key']][0]} "
+                                 f"(នៅសល់ {kh_num((nh['start'] - today).days)} ថ្ងៃ)")
+        parts.append("\n" + "\n".join(cal_lines))
     except Exception:
         pass
     try:
