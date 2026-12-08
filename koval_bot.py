@@ -36,12 +36,15 @@ NO_DELETE = {"sendPoll"}   # មិនលុប poll ព្រោះលុបហ
 from khmer_food import FOODS, THAI_FOODS
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+GROQ_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile").strip()
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 ANTHROPIC_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
-# ប្រើ Gemini បើមាន GEMINI_API_KEY បើមិនដូច្នេះប្រើ Anthropic
-AI_PROVIDER = "gemini" if GEMINI_KEY else "anthropic"
-AI_KEY = GEMINI_KEY or ANTHROPIC_KEY
-AI_MODEL = os.getenv("AI_MODEL") or ("gemini-flash-latest" if GEMINI_KEY else "claude-sonnet-5-5")
+# ប្រើ Groq ជាមុនបើមាន GROQ_API_KEY បន្ទាប់មក Gemini រួច Anthropic
+AI_PROVIDER = "groq" if GROQ_KEY else ("gemini" if GEMINI_KEY else "anthropic")
+AI_KEY = GROQ_KEY or GEMINI_KEY or ANTHROPIC_KEY
+AI_MODEL = os.getenv("AI_MODEL") or (
+    GROQ_MODEL if GROQ_KEY else ("gemini-flash-latest" if GEMINI_KEY else "claude-sonnet-5-5")
 FINNHUB_KEY = os.getenv("FINNHUB_KEY", "").strip()
 # ក្រុមដែលអនុញ្ញាតឱ្យប្រើ bot (ដាក់លេខ Chat ID បំបែកដោយក្បៀស)។ ទទេ = អនុញ្ញាតគ្រប់ក្រុម
 TZ = ZoneInfo("Asia/Phnom_Penh")
