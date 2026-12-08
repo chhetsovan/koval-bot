@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo
 
 import html
 import httpx
+from groq import AsyncGroq
 from telegram import ChatPermissions, Update
 from telegram.ext import (ApplicationHandlerStop, Application, CommandHandler, ContextTypes, Defaults,
                           ExtBot, MessageHandler, filters)
