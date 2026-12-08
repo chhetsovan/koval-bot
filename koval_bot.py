@@ -43,7 +43,7 @@ ANTHROPIC_KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
 # ប្រើ Groq ជាមុនបើមាន GROQ_API_KEY បន្ទាប់មក Gemini រួច Anthropic
 AI_PROVIDER = "groq" if GROQ_KEY else ("gemini" if GEMINI_KEY else "anthropic")
 AI_KEY = GROQ_KEY or GEMINI_KEY or ANTHROPIC_KEY
-AI_MODEL = os.getenv("AI_MODEL") or (
+AI_MODEL = os.getenv("AI_MODEL") or ("model-1", "model-2")
     GROQ_MODEL if GROQ_KEY else ("gemini-flash-latest" if GEMINI_KEY else "claude-sonnet-5-5")
 FINNHUB_KEY = os.getenv("FINNHUB_KEY", "").strip()
 # ក្រុមដែលអនុញ្ញាតឱ្យប្រើ bot (ដាក់លេខ Chat ID បំបែកដោយក្បៀស)។ ទទេ = អនុញ្ញាតគ្រប់ក្រុម
