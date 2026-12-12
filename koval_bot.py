@@ -5,8 +5,10 @@ Run:      BOT_TOKEN=xxxx python koval_bot.py
 Optional: GEMINI_API_KEY=xxxx ឬ ANTHROPIC_API_KEY=xxxx  (សម្រាប់ /ask, /summary និងជជែកឆ្លាតវៃ)
 """
 import asyncio
+import hashlib
 import itertools
 import time
+import traceback
 import ast
 import csv
 import io
@@ -22,8 +24,8 @@ from zoneinfo import ZoneInfo
 
 import html
 import httpx
-from telegram import ChatPermissions, Update
-from telegram.ext import (ApplicationHandlerStop, Application, CommandHandler, ContextTypes, Defaults,
+from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (ApplicationHandlerStop, Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
                           ExtBot, MessageHandler, filters)
 
 BOT_DELETE_SECONDS = 5 * 60 * 60        # សារ bot ក្នុងក្រុម លុបបន្ទាប់ពី 5 ម៉ោង
@@ -55,7 +57,11 @@ SYSTEM = ("អ្នកគឺជា Bot ឈ្មោះ Koval ក្នុង Te
 try:
     with open(DATA_FILE, encoding="utf-8") as f:
         DATA = json.load(f)
-except Exception:
+except FileNotFoundError:
+    DATA = {}
+except Exception as e:
+    print(f"[ទិន្នន័យ] ឯកសារខូច {e!r}; រក្សាទុកជា .bad")
+    os.replace(DATA_FILE, DATA_FILE + ".bad")
     DATA = {}
 for k in ("rules", "welcome", "scores", "stats", "warns", "birthdays", "daily"):
     DATA.setdefault(k, {})
@@ -63,8 +69,10 @@ HISTORY = {}  # chat_id -> last messages (in memory)
 
 
 def save():
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+    tmp = DATA_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(DATA, f, ensure_ascii=False)
+    os.replace(tmp, DATA_FILE)
 
 
 # ---------------------------------------------------------------- helpers
@@ -95,7 +103,7 @@ def _ai_fail(msg):
     return None
 
 
-async def ai(prompt, system=SYSTEM):
+async def ai(prompt, system=SYSTEM, max_tokens=None):
     global LAST_AI_ERROR
     LAST_AI_ERROR = ""
     if not AI_KEY:
@@ -108,13 +116,13 @@ async def ai(prompt, system=SYSTEM):
                     headers={"x-goog-api-key": AI_KEY, "Content-Type": "application/json"},
                     json={"systemInstruction": {"parts": [{"text": system}]},
                           "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-                          "generationConfig": {"maxOutputTokens": 2000}})
+                          "generationConfig": {"maxOutputTokens": max_tokens or 2000}})
             else:
                 r = await c.post(
                     "https://api.anthropic.com/v1/messages",
                     headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01",
                              "content-type": "application/json"},
-                    json={"model": AI_MODEL, "max_tokens": 700, "system": system,
+                    json={"model": AI_MODEL, "max_tokens": max_tokens or 700, "system": system,
                           "messages": [{"role": "user", "content": prompt}]})
         if r.status_code != 200:
             return _ai_fail(f"{AI_PROVIDER} HTTP {r.status_code}: {r.text[:300]}")
@@ -140,6 +148,9 @@ async def is_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     chat, user = update.effective_chat, update.effective_user
     if chat.type == "private":
         return True
+    msg = update.effective_message
+    if msg and msg.sender_chat and msg.sender_chat.id == chat.id:  # admin អនាមិក
+        return True
     m = await ctx.bot.get_chat_member(chat.id, user.id)
     return m.status in ("administrator", "creator")
 
@@ -156,9 +167,9 @@ async def rss(url, n=5):
 
 def add_score(chat_id, user, pts=1):
     s = DATA["scores"].setdefault(str(chat_id), {}).setdefault(
-        str(user.id), {"name": user.first_name, "pts": 0})
+        str(user.id), {"name": user.full_name, "pts": 0})
     s["pts"] += pts
-    s["name"] = user.first_name
+    s["name"] = user.full_name
     save()
 
 
@@ -234,10 +245,6 @@ WOULDYOU = [f"ជ្រើសរើស៖ {a} 🆚 {b}?" for a, b in itertools.c
 
 
 # ---------------------------------------------------------------- [1] chat fun
-async def hello(u, c):
-    await u.message.reply_text(f"សួស្តី {u.effective_user.first_name}! 👋 ខ្ញុំគឺ Koval សូមស្វាគមន៍ 🎉")
-
-
 def combo(a, b, sep=" "):
     return random.choice(a) + sep + random.choice(b)
 
@@ -317,35 +324,39 @@ def quote_text():
     return f"{random.choice(QUOTE_START)} {random.choice(QUOTE_END)}"
 
 
-async def joke(u, c): await u.message.reply_text(random.choice(JOKES))
-async def quote(u, c):
-    await u.message.reply_text("💬 " + quote_text())
+def reply_target(u, c):
+    """(id, ឈ្មោះពេញ) របស់អ្នកដែលត្រូវ reply។ បើ reply លើសារព្រមានលីងរបស់ bot នឹងយកអ្នកផ្ញើលីង"""
+    r = u.message.reply_to_message
+    if not r:
+        return None
+    offender = c.chat_data.get("link_offenders", {}).get(r.message_id)
+    if offender:
+        return offender
+    if not r.from_user or r.from_user.is_bot:
+        return None
+    return r.from_user.id, r.from_user.full_name
 
 
-async def fact(u, c): await u.message.reply_text("💡 " + random.choice(FACTS))
-async def truth(u, c):
-    await u.message.reply_text("🫣 Truth: " + truth_text())
-
-
-async def dare(u, c):
-    await u.message.reply_text("😈 Dare: " + dare_text())
-
-
-async def wouldyou(u, c):
-    await u.message.reply_text("🤔 " + would_text())
+async def add_warning(bot, chat_id, user_id):
+    """បន្ថែមការព្រមាន ១ ដង។ ត្រឡប់ (ចំនួន, បានបិទសំឡេងឬអត់)"""
+    k = f"{chat_id}:{user_id}"
+    n = DATA["warns"].get(k, 0) + 1
+    DATA["warns"][k] = 0 if n >= 3 else n
+    save()
+    if n < 3:
+        return n, False
+    try:
+        await bot.restrict_chat_member(chat_id, user_id, ChatPermissions(can_send_messages=False),
+                                       until_date=dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1))
+        return n, True
+    except Exception as e:
+        print(f"[ព្រមាន] មិនអាចបិទសំឡេង {user_id}: {e!r}")
+        return n, False
 
 
 def target_name(u):
     r = u.message.reply_to_message
-    return (r.from_user.first_name if r else u.effective_user.first_name)
-
-
-async def roast(u, c):
-    await u.message.reply_text(roast_text(target_name(u)))
-
-
-async def compliment(u, c):
-    await u.message.reply_text(compliment_text(target_name(u)))
+    return (r.from_user.full_name if r else u.effective_user.full_name)
 
 
 ANSWER_SECONDS = 120  # អស់ពេលហើយបង្ហាញចម្លើយ
@@ -373,10 +384,341 @@ async def reveal(u, c):
     await u.message.reply_text(f"🔎 ចម្លើយគឺ: {ans[0]}")
 
 
-async def riddle(u, c):
-    q, a = random.choice(RIDDLES)
-    await set_answer(u, c, a, "riddle")
-    await u.message.reply_text(f"🧩 {q}\n(ឆ្លើយក្នុងក្រុមបាន!)")
+# ---------------------------------------------------------------- ជជែកកម្សាន្ត៖ មិនជាន់គ្នា
+JOKES += [
+    "គ្រូ៖ ហេតុអ្វីមកយឺត? សិស្ស៖ ព្រោះផ្លាកសរសេរថា «សាលារៀន បើកយឺតៗ» 🚸",
+    "ប្តី៖ អូនចង់ញ៉ាំអី? ប្រពន្ធ៖ អីក៏បាន។ ពីរម៉ោងក្រោយ នៅតែរក «អីក៏បាន» មិនឃើញ 😂",
+    "ខ្ញុំមិនខ្ជិលទេ ខ្ញុំគ្រាន់តែសន្សំថាមពល 🔋",
+    "លុយខ្ញុំចេះហោះ ចេញថ្ងៃណា បាត់ថ្ងៃហ្នឹង 💸",
+    "ខ្ញុំសម្រេចចិត្តតមអាហារ... ចាប់ពីថ្ងៃស្អែក ហើយថ្ងៃស្អែកមិនដែលមកដល់ 🍰",
+    "ម៉ោងរោទិ៍ និងខ្ញុំ មិនដែលត្រូវគ្នាទេ ⏰",
+    "មិត្ត៖ ឯងនៅណា? ខ្ញុំ៖ ជិតដល់ហើយ (ទើបតែក្រោកពីគេង) 🛌",
+    "Wi-Fi ដាច់ ៥ នាទី ទើបដឹងថាក្នុងផ្ទះមានមនុស្សច្រើនណាស់ 📶",
+    "ខ្ញុំចូលផ្ទះបាយរកអីញ៉ាំ ៥ ដង ទូទឹកកកនៅដដែល 🧊",
+    "គ្រូ៖ ១+១ ស្មើប៉ុន្មាន? សិស្ស៖ គ្រូមិនដឹងដែរឬ? 🤔",
+    "ថ្មពិល ១% ហើយខ្ញុំរត់លឿនជាងអ្នករត់ប្រណាំង 🔌",
+    "ខ្ញុំនិយាយថា «មើលមួយភាគទៀត» តាំងពី ៦ ភាគមុន 📺",
+]
+FACTS += [
+    "ពន្លឺព្រះអាទិត្យប្រើពេលប្រហែល ៨ នាទី ដើម្បីមកដល់ផែនដី ☀️", "ត្រីបាឡែនខៀវ ជាសត្វធំបំផុតលើផែនដី 🐋",
+    "សត្វអូទ្រីស ជាបក្សីធំបំផុត 🐦", "សត្វខ្លាឃ្មុំ Cheetah ជាសត្វរត់លឿនបំផុតលើគោក 🐆",
+    "សត្វកវែង និងមនុស្ស មានឆ្អឹងក ៧ ដូចគ្នា 🦒", "មេអំបៅដឹងរសជាតិដោយជើង 🦋",
+    "ប្រចៀវជាថនិកសត្វតែមួយក្រុម ដែលហោះបានពិតប្រាកដ 🦇", "ភពព្រហស្បតិ៍ ជាភពធំបំផុតក្នុងប្រព័ន្ធព្រះអាទិត្យ 🪐",
+    "មហាសមុទ្រប៉ាស៊ីហ្វិក ធំជាងគេលើពិភពលោក 🌊", "មនុស្សពេញវ័យមានឆ្អឹង ២០៦ 🦴",
+    "បេះដូងមនុស្សមាន ៤ ថត ❤️", "ទន្លេសាបហូរបញ្ច្រាសទិសតាមរដូវ 🇰🇭",
+    "សេះសមុទ្រឈ្មោលជាអ្នកពរកូន 🐠", "មួយថ្ងៃលើភព Venus វែងជាងមួយឆ្នាំរបស់វា 🌍",
+    "ភពសៅរ៍មានដង់ស៊ីតេតិចជាងទឹក 🪐", "សំឡេងធ្វើដំណើរក្នុងទឹក លឿនជាងក្នុងខ្យល់ 🔊",
+    "ដំរីលោតមិនបានទេ 🐘", "ផ្សោតគេងដោយខួរក្បាលម្ខាងម្តង 🐬",
+    "ខ្លាឃ្មុំតំបន់ប៉ូលមានស្បែកពណ៌ខ្មៅ 🐻‍❄️", "សត្វស្លាប Hummingbird អាចហោះថយក្រោយបាន 🐦",
+    "តាមរុក្ខសាស្ត្រ ចេកត្រូវបានរាប់ជាផ្លែប៊ឺរី 🍌",
+]
+RIDDLES += [
+    ("មានមុខ មានទ្រនិច តែគ្មានមាត់ ប្រាប់ពេលបាន?", "នាឡិកា"), ("អ្វីដែលកាន់តែជូត កាន់តែសើម?", "កន្សែង"),
+    ("មានធ្មេញច្រើន តែមិនចេះខាំ?", "ក្រាស"), ("ដើរតាមអ្នកពេលមានពន្លឺ?", "ស្រមោល"),
+    ("ផ្លែអ្វីមានភ្នែកច្រើន តែមើលមិនឃើញ?", "ម្នាស់"), ("ជារបស់អ្នក តែអ្នកដទៃប្រើច្រើនជាង?", "ឈ្មោះ"),
+    ("មានគ្រាប់ចុចស-ខ្មៅច្រើន តែបើកទ្វារមិនបាន?", "ព្យាណូ"), ("អ្វីដែលឡើងរហូត មិនដែលចុះ?", "អាយុ"),
+    ("មានទំព័រច្រើន ផ្តល់ចំណេះដឹង?", "សៀវភៅ"), ("ផ្លែអ្វីមានបន្លា ក្លិនខ្លាំង?", "ធុរេន"),
+    ("សត្វអ្វីពុនផ្ទះលើខ្នង?", "ខ្យង"), ("កាន់តែឆេះ កាន់តែខ្លី?", "ទៀន"),
+    ("ត្រូវបំបែកសិន ទើបប្រើបាន?", "ស៊ុត"), ("ភ្លឺលើមេឃពេលយប់ រាប់មិនអស់?", "ផ្កាយ"),
+    ("បើកពេលភ្លៀង បិទពេលរាំង?", "ឆ័ត្រ"), ("មើលទៅវា ឃើញតែខ្លួនឯង?", "កញ្ចក់"),
+]
+TRUTH_Q += [
+    "ឈ្មោះហៅក្រៅរបស់អ្នកកាលពីតូចគឺអ្វី?", "រឿងអ្វីធ្វើឱ្យអ្នកសើចខ្លាំងបំផុត?", "App ណាដែលអ្នកប្រើច្រើនជាងគេ?",
+    "ម្ហូបអ្វីដែលអ្នកចម្អិនបានឆ្ងាញ់បំផុត?", "អ្នកណាមានឥទ្ធិពលលើអ្នកបំផុត?", "ចុងក្រោយអ្នកយំដោយសាររឿងអ្វី?",
+    "បើឈ្នះឆ្នោត អ្នកទិញអ្វីមុន?", "ទម្លាប់អាក្រក់ណាដែលអ្នកចង់ឈប់?", "រឿងអ្វីដែលអ្នកមោទនភាពបំផុត?",
+    "អ្នកចូលចិត្តពេលព្រឹក ឬពេលយប់ ហេតុអ្វី?", "កាដូល្អបំផុតដែលអ្នកធ្លាប់ទទួលគឺអ្វី?", "អ្នកចង់មានមុខរបរអ្វីកាលនៅតូច?",
+]
+DARE_ACT += [
+    "សរសេរប្រយោគមួយដោយប្រើតែ Emoji ឱ្យគេទាយ", "ផ្ញើរូបមេឃពីកន្លែងដែលអ្នកនៅ", "ណែនាំបទចម្រៀងមួយដល់ក្រុម",
+    "និយាយអរគុណមិត្តម្នាក់ក្នុងក្រុម", "គូររូបឆ្មាក្នុង ៣០ វិនាទី ហើយផ្ញើមក", "ប្រាប់រឿងកំប្លែងមួយដោយសារសំឡេង",
+    "វាយឈ្មោះខ្លួនឯងបញ្ច្រាសអក្សរ", "ប្រាប់ម្ហូបបីមុខដែលចូលចិត្តបំផុត", "ផ្ញើរូបរបស់ពណ៌ក្រហមនៅក្បែរអ្នក",
+]
+WOULD_OPT += [
+    "រស់នៅមាត់សមុទ្រ 🏖", "រស់នៅលើភ្នំ ⛰", "មើលកុនឥតគិតថ្លៃមួយជីវិត 🎬", "ធ្វើដំណើរឥតគិតថ្លៃមួយជីវិត ✈️",
+    "មិនប្រើទូរស័ព្ទមួយខែ 📵", "មិនញ៉ាំបង្អែមមួយឆ្នាំ 🍰", "ចេះភាសាគ្រប់ប្រទេស 🗣", "ចេះចម្អិនម្ហូបគ្រប់មុខ 👨‍🍳",
+]
+QUOTE_START += [
+    "ការរៀនពីកំហុសធ្វើឱ្យយើងខ្លាំង", "មិត្តល្អមានតម្លៃជាងមាស", "ការអត់ធ្មត់ផ្តល់ផ្លែផ្កា",
+    "ស្នាមញញឹមមួយអាចផ្លាស់ប្តូរថ្ងៃ", "សុខភាពល្អគឺជាទ្រព្យពិត", "ក្តីស្រមៃធំត្រូវការសកម្មភាពតូចៗ",
+]
+# ---- មាតិកាបន្ថែម (ចំណេះដឹង / ប្រស្នា / កំប្លែង មួយប្រភេទ ៥០)
+FACTS += [
+    'ទឹកពុះនៅ ១០០°C នៅកម្រិតនីវ៉ូទឹកសមុទ្រ 💧',
+    'ទឹកកកអណ្តែតលើទឹក ព្រោះដង់ស៊ីតេតិចជាង 🧊',
+    'ពន្លឺធ្វើដំណើរប្រហែល ៣០០,០០០ គីឡូម៉ែត្រក្នុងមួយវិនាទី 💡',
+    'ព្រះអាទិត្យជាផ្កាយមួយ ⭐',
+    'ព្រះចន្ទមិនបញ្ចេញពន្លឺខ្លួនឯងទេ វាចាំងពន្លឺព្រះអាទិត្យ 🌕',
+    'ភពពុធជាភពតូចបំផុតក្នុងប្រព័ន្ធព្រះអាទិត្យ 🪐',
+    'ភព Venus ជាភពក្តៅបំផុតក្នុងប្រព័ន្ធព្រះអាទិត្យ 🔥',
+    'ភពអង្គារមានពណ៌ក្រហម ដោយសារអុកស៊ីដដែក 🔴',
+    'ផែនដីមានផ្ទៃទឹកប្រហែល ៧១% 🌍',
+    'ភ្នំអេវឺរ៉េសខ្ពស់ជាងគេ ធៀបនឹងនីវ៉ូទឹកសមុទ្រ 🏔',
+    'រណ្តៅសមុទ្រ Mariana ជាកន្លែងសមុទ្រជ្រៅបំផុត 🌊',
+    'ទ្វីបអាស៊ីធំជាងគេលើពិភពលោក 🌏',
+    'ប្រទេសរុស្ស៊ីមានផ្ទៃដីធំជាងគេ 🗺',
+    'បុរីវ៉ាទីកង់ជារដ្ឋតូចបំផុតលើពិភពលោក 🏛',
+    'ទ្វីបអង់តាក់ទិកជាទ្វីបត្រជាក់បំផុត ❄️',
+    'ហ្គ្រីនឡែនជាកោះធំបំផុតលើពិភពលោក 🏝',
+    'ប្រាសាទអង្គរវត្តកសាងក្នុងសតវត្សរ៍ទី ១២ 🛕',
+    'ព្រះបាទសូរ្យវរ្ម័នទី ២ ជាអ្នកកសាងប្រាសាទអង្គរវត្ត 👑',
+    'ប្រាសាទបាយ័នល្បីដោយសាររូបមុខញញឹមធំៗ 🙂',
+    'ប្រាសាទព្រះវិហារត្រូវបានចុះបញ្ជីបេតិកភណ្ឌពិភពលោកឆ្នាំ ២០០៨ 🏯',
+    'ប្រាសាទសំបូរព្រៃគុកស្ថិតនៅខេត្តកំពង់ធំ 🧱',
+    'របាំព្រះរាជទ្រព្យខ្មែរ ជាបេតិកភណ្ឌវប្បធម៌អរូបីរបស់ពិភពលោក 💃',
+    'ល្ខោនស្រមោលស្បែកធំ ជាសិល្បៈបុរាណរបស់ខ្មែរ 🎭',
+    'ផ្កាជាតិរបស់កម្ពុជាគឺផ្ការំដួល 🌼',
+    'ផ្សោតទន្លេមេគង្គអាចឃើញនៅខេត្តក្រចេះ 🐬',
+    'ក្រពើភ្នែកឡាន គឺសត្វល្មូនធំជាងគេដែលនៅរស់ 🐊',
+    'ពីងពាងមានជើង ៨ 🕷',
+    'សត្វល្អិតមានជើង ៦ 🐜',
+    'ត្រីបាឡែនជាថនិកសត្វ មិនមែនត្រីទេ 🐳',
+    'ត្រីភាគច្រើនដកដង្ហើមដោយស្រកី 🐟',
+    'កង្កែបអាចស្រូបអុកស៊ីសែនតាមស្បែក 🐸',
+    'ឃ្មុំរាំដើម្បីប្រាប់គ្នាពីទីតាំងផ្កា 🐝',
+    'ស្រមោចអាចលើករបស់ធ្ងន់ជាងខ្លួនច្រើនដង 🐜',
+    'អណ្តើកមួយចំនួនអាចរស់លើស ១០០ ឆ្នាំ 🐢',
+    'សត្វភេនឃ្វីនជាបក្សីដែលហោះមិនបាន 🐧',
+    'ពស់ហិតក្លិនដោយប្រើអណ្តាត 🐍',
+    'ឆ្មាមិនអាចដឹងរសផ្អែមបានទេ 🐱',
+    'ច្រមុះឆ្កែហិតក្លិនបានពូកែជាងមនុស្សឆ្ងាយណាស់ 🐶',
+    'គោមានក្រពះបែងចែកជា ៤ ថត 🐄',
+    'ស្នាមម្រាមដៃមនុស្សម្នាក់ៗមិនដូចគ្នាទេ ☝️',
+    'ស្បែកជាសរីរាង្គធំបំផុតរបស់រាងកាយ 🧍',
+    'ឆ្អឹងភ្លៅជាឆ្អឹងវែងបំផុតក្នុងខ្លួនមនុស្ស 🦵',
+    'ឆ្អឹងតូចបំផុតរបស់មនុស្សស្ថិតក្នុងត្រចៀក 👂',
+    'ខួរក្បាលប្រើថាមពលប្រហែល ២០% របស់រាងកាយ 🧠',
+    'ក្មេងទើបកើតមានឆ្អឹងច្រើនជាងមនុស្សពេញវ័យ 👶',
+    'ថ្នាំកូនធ្មេញ (Enamel) ជាសារធាតុរឹងបំផុតក្នុងរាងកាយ 🦷',
+    'រុក្ខជាតិស្រូបកាបូនឌីអុកស៊ីត ហើយបញ្ចេញអុកស៊ីសែនពេលធ្វើរស្មីសំយោគ 🌿',
+    'ឫស្សីជារុក្ខជាតិដែលដុះលឿនបំផុតមួយ 🎋',
+    'ពេជ្រ និងខ្មៅដៃ (Graphite) សុទ្ធតែកើតពីកាបូន 💎',
+    'ឥន្ទធនូកើតពីពន្លឺព្រះអាទិត្យឆ្លងកាត់ដំណក់ទឹក 🌈',
+]
+RIDDLES += [
+    ('មានជើងបួន តែដើរមិនបាន?', 'តុ'),
+    ('ពាក់លើច្រមុះ ជួយឱ្យមើលច្បាស់?', 'វ៉ែនតា'),
+    ('ពាក់លើក្បាល ការពារកម្តៅថ្ងៃ?', 'មួក'),
+    ('ពាក់ជាគូ ដើរទៅណាក៏ទៅជាមួយ?', 'ស្បែកជើង'),
+    ('កាន់វាសរសេរ កាន់តែប្រើកាន់តែខ្លី?', 'ខ្មៅដៃ'),
+    ('លុបកំហុសគេ តែខ្លួនឯងសឹករលីង?', 'ជ័រលុប'),
+    ('មានមាត់ស្រួចពីរ ចូលចិត្តកាត់?', 'កន្ត្រៃ'),
+    ('ក្បាលត្រូវគេដំ ទើបចូលក្នុងឈើ?', 'ដែកគោល'),
+    ('បក់ខ្យល់ឱ្យគេ តែខ្លួនឯងវិលរហូត?', 'កង្ហារ'),
+    ('ដាក់អ្វីក៏ត្រជាក់ នៅក្នុងផ្ទះបាយ?', 'ទូទឹកកក'),
+    ('និយាយបាន ស្តាប់បាន ដាក់ក្នុងហោប៉ៅបាន?', 'ទូរស័ព្ទ'),
+    ('មានកង់ពីរ ត្រូវធាក់ទើបទៅមុខ?', 'កង់'),
+    ('ហោះលើមេឃ ដឹកមនុស្សទៅឆ្ងាយ?', 'យន្តហោះ'),
+    ('រត់លើទឹក ដឹកមនុស្សឆ្លងទន្លេ?', 'ទូក'),
+    ('ហោះពេលមានខ្យល់ ក្មេងកាន់ខ្សែ?', 'ខ្លែង'),
+    ('អង្គុយលើវាបាន មានបង្អែកខ្នង?', 'កៅអី'),
+    ('ដេកលើវាពេលយប់?', 'គ្រែ'),
+    ('កើយក្បាលពេលគេង?', 'ខ្នើយ'),
+    ('បាំងមូសពេលគេង?', 'មុង'),
+    ('ចាក់សោបាន បើកបាន ចូលចេញរាល់ថ្ងៃ?', 'ទ្វារ'),
+    ('ចាក់ចូលរន្ធ ហើយមួលទើបបើកបាន?', 'កូនសោ'),
+    ('លាងហើយមានពពុះ?', 'សាប៊ូ'),
+    ('ដុសរាល់ព្រឹក ឱ្យធ្មេញស?', 'ច្រាស'),
+    ('ឡើងភ្លាមភ្លឺ ចុចម្តងងងឹត?', 'អំពូល'),
+    ('ក្តៅខ្លាំង ចម្អិនបាយបាន តែកាន់មិនបាន?', 'ភ្លើង'),
+    ('ធ្លាក់ពីលើមេឃ ធ្វើឱ្យដីសើម?', 'ភ្លៀង'),
+    ('បក់មកត្រជាក់ តែមើលមិនឃើញ?', 'ខ្យល់'),
+    ('រះពេលព្រឹក លិចពេលល្ងាច?', 'ព្រះអាទិត្យ'),
+    ('ពេលខ្លះពេញវង់ ពេលខ្លះដូចកណ្តៀវ?', 'ព្រះចន្ទ'),
+    ('ចេញក្រោយភ្លៀង មានប្រាំពីរពណ៌?', 'ឥន្ទធនូ'),
+    ('ច្រមុះវែង ត្រចៀកធំ?', 'ដំរី'),
+    ('កវែងជាងគេ ស៊ីស្លឹកឈើលើចុង?', 'កវែង'),
+    ('ឆ្នូតសខ្មៅ រាងដូចសេះ?', 'សេះបង្កង់'),
+    ('ព្រឹកឡើងរងាវដាស់គេ?', 'មាន់'),
+    ('ចូលចិត្តចាប់កណ្តុរ ស្រែកម៉េវៗ?', 'ឆ្មា'),
+    ('ចាំផ្ទះឱ្យម្ចាស់ ចេះព្រុស?', 'ឆ្កែ'),
+    ('ធ្វើសំបុក ផ្តល់ទឹកផ្អែម?', 'ឃ្មុំ'),
+    ('ស្លាបស្អាត ហើរលើផ្កា ធ្លាប់ជាដង្កូវ?', 'មេអំបៅ'),
+    ('ស្រែកពេលយប់ក្រោយភ្លៀង លោតពូកែ?', 'កង្កែប'),
+    ('ដើរយឺត មានស្នូករឹង?', 'អណ្តើក'),
+    ('ដើរទៅចំហៀង មានតង្កៀបពីរ?', 'ក្តាម'),
+    ('វារគ្មានជើង ស្ងួតស្បែកជាប់ៗ?', 'ពស់'),
+    ('បញ្ចេញពន្លឺតូចៗពេលយប់?', 'អំពិលអំពែក'),
+    ('ផ្លែលឿងកោង សត្វស្វាចូលចិត្ត?', 'ចេក'),
+    ('ខាងក្រៅបៃតង ខាងក្នុងក្រហម គ្រាប់ខ្មៅ?', 'ឪឡឹក'),
+    ('ខាងក្រៅរឹង ខាងក្នុងមានទឹក?', 'ដូង'),
+    ('កាត់វាពេលណា ស្រក់ទឹកភ្នែកពេលនោះ?', 'ខ្ទឹមបារាំង'),
+    ('ពណ៌ស ប្រៃ ដាក់ក្នុងម្ហូប?', 'អំបិល'),
+    ('ពណ៌ស ផ្អែម ស្រមោចចូលចិត្ត?', 'ស្ករ'),
+    ('ដាំក្នុងស្រែ ក្លាយជាបាយរាល់ថ្ងៃ?', 'ស្រូវ'),
+]
+JOKES += [
+    'គ្រូ៖ ធ្វើកិច្ចការផ្ទះហើយនៅ? សិស្ស៖ ផ្ទះខ្ញុំគ្មានកិច្ចការទេគ្រូ មានតែម៉ាក់ 😅',
+    'ខ្ញុំមិនភ្លេចទេ ខ្ញុំគ្រាន់តែនឹកមិនឃើញ 🤔',
+    'កាបូបខ្ញុំដូចខ្ទឹមបារាំង បើកមើលម្តង ចង់យំម្តង 🧅',
+    'អ្នកលក់៖ អាវនេះពាក់ទៅស្អាតណាស់! ខ្ញុំ៖ បងមិនទាន់ឃើញខ្ញុំពាក់ផង 👕',
+    'ខ្ញុំរត់រាល់ថ្ងៃ... រត់គេចពីការងារផ្ទះ 🏃',
+    'ជញ្ជីងផ្ទះខ្ញុំខូចហើយ វាបង្ហាញលេខធំពេក ⚖️',
+    'ម៉ាក់៖ បាយឆ្អិនហើយ! ខ្ញុំ៖ មកហើយ! (មួយម៉ោងក្រោយ) 🍚',
+    'ខ្ញុំចូលគេងលឿនណាស់ លឿនម៉ោង ២ ព្រឹក 🌙',
+    'ដំបូងថាមើលទូរស័ព្ទ ៥ នាទី ងើបមុខឡើង ភ្លឺបាត់ 📱',
+    'ខ្ញុំសន្សំលុយបានច្រើនណាស់ ក្នុងសុបិន 💤',
+    'គ្រូ៖ ហេតុអ្វីដេកក្នុងថ្នាក់? សិស្ស៖ ខ្ញុំកំពុងតាមរកក្តីស្រមៃ 😴',
+    'មិត្ត៖ ខ្ចីលុយ ១០ ដុល្លារ។ ខ្ញុំ៖ ឯងអានចិត្តខ្ញុំខុសហើយ ខ្ញុំទើបចង់ខ្ចីឯង 🤝',
+    'ខ្ញុំញ៉ាំសាឡាត់ហើយ... ជាមួយបាយពីរចាន និងសាច់អាំង 🥗',
+    'ភ្លើងដាច់ភ្លាម ទើបគ្រួសារបានជួបមុខគ្នា 🕯',
+    'ទូរស័ព្ទធ្លាក់ លឿនជាងបេះដូងខ្ញុំទៅចាប់ 💔',
+    'ខ្ញុំមិនខឹងទេ (សរសេរអក្សរធំទាំងអស់) 😤',
+    'ការងារច្រើនណាស់ ដូច្នេះខ្ញុំសម្រាកសិន ដើម្បីគិតថាធ្វើអាណាមុន ☕',
+    'ពេទ្យ៖ ត្រូវហាត់ប្រាណខ្លះ។ ខ្ញុំ៖ លើកស្លាបព្រារាប់ដែរទេ? 🥄',
+    'ប្រពន្ធ៖ មើលខ្ញុំស្លៀកអាវនេះធាត់ទេ? ប្តី៖ ថ្ម Wi-Fi ដាច់ហើយ ស្តាប់មិនឮ 🏃\u200d♂️',
+    'ខ្ញុំមានទេពកោសល្យពិសេស គឺរកតេឡេមិនឃើញ ទាំងដែលអង្គុយលើវា 📺',
+    'ថ្ងៃច័ន្ទមកលឿន ថ្ងៃសៅរ៍មកយឺត តើអ្នកណារៀបប្រតិទិន? 🗓',
+    'ខ្ញុំនិយាយជាមួយខ្លួនឯង ព្រោះត្រូវការយោបល់អ្នកជំនាញ 🧐',
+    'មិត្ត៖ ម៉េចស្ងាត់ម្ល៉េះ? ខ្ញុំ៖ កំពុងញ៉ាំ កុំរំខាន 🍜',
+    'អាកាសធាតុក្តៅខ្លាំង រហូតកង្ហារសុំច្បាប់សម្រាក 🥵',
+    'ខ្ញុំបើកសៀវភៅរៀន សៀវភៅបើកខ្ញុំឱ្យងងុយ 📚',
+    'លេខសម្ងាត់ខ្ញុំគឺ «ភ្លេចហើយ» ព្រោះពេលវាយខុស វាប្រាប់ថាភ្លេចហើយ 🔐',
+    'អ្នកបើកតាក់ស៊ី៖ ទៅណាបង? ខ្ញុំ៖ ទៅរកក្តីសុខ។ គាត់ដឹកទៅហាងបាយ 🛺',
+    'ខ្ញុំចង់ក្រោកពីព្រលឹម តែព្រលឹមក្រោកមុនពេក 🌅',
+    'ទិញសៀវភៅ ១០ ក្បាល អានបាន ១ ទំព័រ តែមើលទៅឆ្លាតណាស់ 🤓',
+    'ម៉ាក់រកអីក៏ឃើញ ខ្ញុំរកអីក៏ «ម៉ាក់ នៅឯណា?» 👩',
+    'ខ្ញុំផ្ញើសារខុសក្រុម ហើយចង់ប្តូរភពរស់នៅ 🚀',
+    'ថតរូប ១០០ សន្លឹក រើសបាន ១ ហើយ ១ ហ្នឹងក៏បិទភ្នែក 📸',
+    'ខ្ញុំមិនចាស់ទេ គ្រាន់តែខ្នងឈឺមុនអាយុ 🧓',
+    'ការតមអាហាររបស់ខ្ញុំល្អណាស់ រហូតដល់ឃើញតូបលក់ចេកចៀន 🍌',
+    'គ្រូ៖ ឱ្យឧទាហរណ៍ពីភាពខ្ជិល។ សិស្សប្រគល់ក្រដាសទទេ ហើយបាន ១០ ពិន្ទុ 📄',
+    'ខ្ញុំប្រាប់ថា «៥ នាទីទៀតដល់» តាំងពីមិនទាន់ងូតទឹក 🚿',
+    'ប្រាក់ខែមកដល់ យើងទើបតែសួស្តីគ្នា វាលាហើយ 👋',
+    'ឆ្មាខ្ញុំមើលខ្ញុំ ដូចខ្ញុំជំពាក់ថ្លៃផ្ទះវា 🐱',
+    'ឆ្កែខ្ញុំឆ្លាតណាស់ ហៅវាមក វាធ្វើដូចមិនឮ ដូចខ្ញុំអីចឹង 🐶',
+    'ខ្ញុំចូលផ្សារទិញតែអំបិល ចេញមកមានបីថង់ធំ អត់មានអំបិល 🛍',
+    'ភ្ញៀវមកផ្ទះ ទើបដឹងថាខ្លួនឯងចេះបោសផ្ទះ 🧹',
+    'កាមេរ៉ាមុខបើកដោយចៃដន្យ ជារឿងរន្ធត់បំផុតប្រចាំថ្ងៃ 🤳',
+    'ខ្ញុំកត់ការងារត្រូវធ្វើ ហើយបាត់ក្រដាសកត់ ✅',
+    'ប្អូន៖ បង ចេះហែលទឹកទេ? បង៖ ចេះ... លើគ្រែ 🏊',
+    'អ្នកលក់៖ ថែមទៀតទេ? ខ្ញុំ៖ ថែមលុយឱ្យខ្ញុំបានទេ? 💵',
+    'ខ្ញុំរង់ចាំភ្លៀងរាំង ដើម្បីទៅធ្វើការ ភ្លៀងយល់ចិត្ត ធ្លាក់ពេញថ្ងៃ ☔',
+    'ដាក់ម៉ោងរោទិ៍ ៥ លើក ដើម្បីបានរំខានអ្នកផ្ទះ ៥ ដង ⏰',
+    'គូស្នេហ៍៖ អូននឹកបង។ បង៖ នឹកប៉ុនណា? អូន៖ ប៉ុនថ្លៃកាហ្វេមួយកែវ ☕',
+    'ខ្ញុំជាអ្នកស្តាប់ល្អ ជាពិសេសពេលគេនិយាយថា «ញ៉ាំបាយ» 👂',
+    'រឿងកំប្លែងនេះវែងណាស់... តែខ្ញុំភ្លេចហើយ 🙃',
+]
+ROASTS = [f"{{n}} {t} {tail}" for t in ROAST_TRAIT for tail in ROAST_TAIL]
+COMPLIMENTS = [f"{{n}} {t} {tail}" for t in COMP_TRAIT for tail in COMP_TAIL]
+HELLOS = [f"{g} {{n}}! {b}" for g in ("👋 សួស្តី", "😄 ជម្រាបសួរ", "🌟 ហេឡូ", "🎉 ស្វាគមន៍", "🙌 យ៉ូ",
+                                      "🤗 រីករាយដែលបានជួប", "✨ សួស្តីមិត្ត", "🌸 ជម្រាបសួរ លោក/អ្នក")
+          for b in ("ថ្ងៃនេះយ៉ាងម៉េចដែរ?", "ញ៉ាំបាយហើយនៅ? 🍚", "សូមឱ្យមានថ្ងៃល្អ 🍀", "មកលេងហ្គេមអត់? 🎮",
+                    "ចង់ស្តាប់រឿងកំប្លែងទេ? 😂", "នឹកដែរតើ 🤭", "សុខសប្បាយជាទេ? 🙏", "វាយ /fun មកលេងគ្នា!",
+                    "ថ្ងៃនេះមានរឿងអីសប្បាយ? 💬", "កុំភ្លេចផឹកទឹក 💧")]
+
+FUN = {  # kind: (ស្លាក, ក្បាលសារ, បញ្ជី, ការណែនាំសម្រាប់ AI បង្កើតថ្មី)
+    "joke": ("😂 រឿងកំប្លែង", "", JOKES, "រឿងកំប្លែងខ្លីៗ សមរម្យ"),
+    "riddle": ("🧩 ប្រស្នា", "🧩 ", RIDDLES, "ប្រស្នា ដែលចម្លើយជាពាក្យខ្មែរតែមួយ ជាទម្រង់ [សំណួរ, ចម្លើយ]"),
+    "fact": ("💡 ចំណេះដឹង", "💡 ", FACTS, "ការពិតគួរឱ្យចាប់អារម្មណ៍ ដែលប្រាកដថាត្រឹមត្រូវ"),
+    "quote": ("💬 ពាក្យពេចន៍", "💬 ", [f"{a} {b}" for a in QUOTE_START for b in QUOTE_END], "ពាក្យលើកទឹកចិត្ត"),
+    "truth": ("🫣 Truth", "🫣 Truth: ", TRUTH_Q, "សំណួរ Truth សមរម្យសម្រាប់មិត្តភក្តិ"),
+    "dare": ("😈 Dare", "😈 Dare: ", [f"{a} {t} 🎯" for a in DARE_ACT for t in DARE_TARGET],
+             "ការប្រកួត Dare ដែលមានសុវត្ថិភាព និងមិនធ្វើឱ្យអាម៉ាស់"),
+    "wouldyou": ("🤔 ជ្រើសរើស", "🤔 ", [f"ជ្រើសរើស៖ {a} ឬ {b}?" for a, b in itertools.combinations(WOULD_OPT, 2)],
+                 "សំណួរ «ជ្រើសរើស A ឬ B» កំប្លែងៗ"),
+    "roast": ("🔥 Roast", "", ROASTS, None),
+    "compliment": ("💖 សរសើរ", "", COMPLIMENTS, None),
+    "hello": ("👋 សួស្តី", "", HELLOS, None),
+}
+
+
+def item_id(item):
+    return hashlib.md5(str(item).encode()).hexdigest()[:10]
+
+
+async def refill(kind, pool):
+    """សុំ AI បង្កើតមាតិកាថ្មី ពេលជិតអស់"""
+    what = FUN[kind][3]
+    if not AI_KEY or not what:
+        return []
+    sample = json.dumps(random.sample(pool, min(8, len(pool))), ensure_ascii=False)
+    r = await ai(f"បង្កើត{what} ថ្មី ១០ ជាភាសាខ្មែរ មិនដូចឧទាហរណ៍ទាំងនេះ៖ {sample}\n"
+                 "ឆ្លើយតែ JSON array ប៉ុណ្ណោះ", system="អ្នកបង្កើតមាតិកាកម្សាន្តសមរម្យ។", max_tokens=3000)
+    try:
+        items = json.loads(re.search(r"\[.*\]", r, re.S).group())
+    except Exception:
+        return []
+    if kind == "riddle":
+        return [list(x) for x in items if isinstance(x, list) and len(x) == 2 and all(isinstance(y, str) for y in x)]
+    return [x.strip() for x in items if isinstance(x, str) and x.strip()]
+
+
+async def next_item(chat_id, kind):
+    """ជ្រើសមួយដែលក្រុមនេះមិនទាន់ឃើញ"""
+    extra = DATA.setdefault("extra", {}).setdefault(kind, [])
+    pool = FUN[kind][2] + extra
+    used = DATA.setdefault("used", {}).setdefault(str(chat_id), {}).setdefault(kind, [])
+    seen = set(used)
+    fresh = [x for x in pool if item_id(x) not in seen]
+    if len(fresh) <= 1:
+        have = {item_id(x) for x in pool}
+        for x in await refill(kind, pool):
+            if item_id(x) not in have:
+                extra.append(x)
+                fresh.append(x)
+                have.add(item_id(x))
+    if not fresh:  # អស់មែនទែន៖ ចាប់ជុំថ្មី ដោយមិនយកអាចុងក្រោយភ្លាមៗ
+        last = used[-1] if used else None
+        used.clear()
+        fresh = [x for x in pool if item_id(x) != last]
+    item = random.choice(fresh)
+    used.append(item_id(item))
+    save()
+    return item
+
+
+async def play(u, c, kind):
+    chat_id = u.effective_chat.id
+    item = await next_item(chat_id, kind)
+    reply = u.message.reply_to_message if u.message else None
+    who = reply.from_user if reply and reply.from_user else u.effective_user
+    head = FUN[kind][1]
+    if kind == "riddle":
+        q, ans = item
+        await set_answer(u, c, ans, "riddle")
+        text = f"{head}{q}\n(ឆ្លើយក្នុងក្រុមបាន! ឬ /reveal)"
+    else:
+        text = head + item.replace("{n}", who.full_name)
+    buttons = InlineKeyboardMarkup([[InlineKeyboardButton("🔁 មួយទៀត", callback_data=f"fun:{kind}"),
+                                     InlineKeyboardButton("🎲 ផ្សេងទៀត", callback_data="fun:menu")]])
+    await c.bot.send_message(chat_id, text, reply_markup=buttons)
+
+
+def fun_menu():
+    b = [InlineKeyboardButton(v[0], callback_data=f"fun:{k}") for k, v in FUN.items()]
+    b.append(InlineKeyboardButton("🎰 ចៃដន្យ", callback_data="fun:random"))
+    return InlineKeyboardMarkup([b[i:i + 2] for i in range(0, len(b), 2)])
+
+
+async def fun_cmd(u, c):
+    await u.effective_chat.send_message("🎉 ចង់លេងអី? ចុចជ្រើសបានតាមចិត្ត", reply_markup=fun_menu())
+
+
+async def fun_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q, chat = u.callback_query, u.effective_chat
+    allowed = allowed_chat_ids()
+    if chat.type != "private" and allowed and chat.id not in allowed:
+        return await q.answer()
+    await q.answer()
+    kind = q.data.split(":")[1]
+    if kind == "random":
+        kind = random.choice(list(FUN))
+    if kind in FUN:
+        await play(u, c, kind)
+    else:
+        await fun_cmd(u, c)
+
+
+async def hello(u, c): await play(u, c, "hello")
+async def joke(u, c): await play(u, c, "joke")
+async def riddle(u, c): await play(u, c, "riddle")
+async def quote(u, c): await play(u, c, "quote")
+async def fact(u, c): await play(u, c, "fact")
+async def truth(u, c): await play(u, c, "truth")
+async def dare(u, c): await play(u, c, "dare")
+async def wouldyou(u, c): await play(u, c, "wouldyou")
+async def roast(u, c): await play(u, c, "roast")
+async def compliment(u, c): await play(u, c, "compliment")
 
 
 # ---------------------------------------------------------------- [2] daily info
@@ -439,6 +781,8 @@ KH_FEEDS = [
 
 
 async def to_km(text):
+    if any("\u1780" <= ch <= "\u17ff" for ch in text):
+        return text
     try:
         d = await get_json("https://api.mymemory.translated.net/get", q=text[:450], langpair="en|km")
         return d["responseData"]["translatedText"] or text
@@ -606,34 +950,225 @@ async def weather(u, c):
 
 
 WAIT_SHARE = {}  # (chat_id, user_id) -> ពេលដែលស្នើចែករំលែកទីតាំង
+FOREVER = 0x7FFFFFFF  # live location គ្មានកំណត់ពេល
 
 
 async def share_location_cmd(u, c):
     WAIT_SHARE[(u.effective_chat.id, u.effective_user.id)] = dt.datetime.now(dt.timezone.utc)
     await u.message.reply_text(
-        "📍 សូមចែករំលែកទីតាំងរបស់អ្នក ក្នុង ៥ នាទី៖\n"
-        "ចុច 📎 → Location → Send Current Location")
+        "📍 ចែករំលែកទីតាំង (ក្នុង ៥ នាទី)\n"
+        "• ទីតាំងបច្ចុប្បន្ន៖ 📎 → Location → Send My Current Location\n"
+        "• ទីតាំងផ្ទាល់៖ 📎 → Location → Share My Live Location\n\n"
+        "🛣 គូសផ្លូវ៖\n"
+        "/route ផ្សារធំថ្មី | អង្គរវត្ត\n"
+        "/route អង្គរវត្ត (ចេញពីកន្លែងអ្នក)\n"
+        "ឬ reply លើ pin ណាមួយ រួចវាយ /route <គោលដៅ>\n\n"
+        "👥 /live បើកកាត Live រួមគ្នា មានប៊ូតុងចូលរួម")
+
+
+def maps_url(dest, origin=None, mode="driving"):
+    """តំណ Google Maps គូសផ្លូវ។ បើគ្មាន origin វាប្រើទីតាំងអ្នកចុច"""
+    url = f"https://www.google.com/maps/dir/?api=1&destination={url_quote(dest)}&travelmode={mode}"
+    return url + (f"&origin={url_quote(origin)}" if origin else "")
+
+
+def pos(lat, lon):
+    return f"{lat:.6f},{lon:.6f}"
+
+
+def route_buttons(dest, origin=None):
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("🚗 ឡាន", url=maps_url(dest, origin)),
+        InlineKeyboardButton("🛵 ម៉ូតូ", url=maps_url(dest, origin, "two-wheeler")),
+        InlineKeyboardButton("🚶 ដើរ", url=maps_url(dest, origin, "walking"))]])
+
+
+async def geocode(q):
+    """ឈ្មោះកន្លែង ឬ "lat,lon" -> (lat, lon, ឈ្មោះ) ឬ None"""
+    m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*", q)
+    if m:
+        lat, lon = float(m.group(1)), float(m.group(2))
+        return (lat, lon, q.strip()) if abs(lat) <= 90 and abs(lon) <= 180 else None
+    try:
+        r = await get_json("https://nominatim.openstreetmap.org/search", q=q, format="json",
+                           limit=1, **{"accept-language": "km,en"})
+        if r:
+            return float(r[0]["lat"]), float(r[0]["lon"]), q.strip()
+    except Exception as e:
+        print(f"[ផ្លូវ] រកកន្លែងមិនបាន {q}: {e!r}")
+    return None
+
+
+async def route(u, c):
+    raw = args_text(c)
+    r = u.message.reply_to_message
+    pin = r.location if r else None
+    parts = [x.strip() for x in raw.split("|") if x.strip()]
+    if not parts and not pin:
+        return await u.message.reply_text(
+            "ប្រើ៖\n/route ចំណុចចេញ | គោលដៅ\n/route គោលដៅ\nឬ reply លើ pin រួចវាយ /route")
+    if not parts:  # reply pin តែប៉ុណ្ណោះ -> ទៅកាន់ pin នោះ
+        return await u.message.reply_text("🛣 ផ្លូវទៅកាន់ pin នេះ (ចេញពីកន្លែងអ្នក)",
+                                          reply_markup=route_buttons(pos(pin.latitude, pin.longitude)))
+    points = []
+    for q in parts[:2]:
+        p = await geocode(q)
+        if not p:
+            return await u.message.reply_text(f"រកមិនឃើញ \"{q}\" ទេ 📍 សាកបន្ថែមឈ្មោះខេត្ត")
+        points.append(p)
+    start = (pin.latitude, pin.longitude, "pin ដែលបាន reply") if pin and len(points) == 1 else None
+    if len(points) == 2:
+        start = points[0]
+    end = points[-1]
+    if start:
+        await u.effective_chat.send_venue(start[0], start[1], "🅰 ចំណុចចេញ", start[2])
+    await u.effective_chat.send_venue(end[0], end[1], "🅱 គោលដៅ", end[2])
+    text = f"🛣 {start[2] if start else 'ទីតាំងអ្នក'} ➜ {end[2]}"
+    if start:
+        try:
+            d = await get_json("https://router.project-osrm.org/route/v1/driving/"
+                               f"{start[1]},{start[0]};{end[1]},{end[0]}", overview="false")
+            leg = d["routes"][0]
+            text += (f"\n📏 {leg['distance'] / 1000:,.1f} km"
+                     f"\n🚗 ប្រហែល {round(leg['duration'] / 60)} នាទី (មិនរាប់ការស្ទះ)")
+        except Exception as e:
+            print(f"[ផ្លូវ] គណនាចម្ងាយមិនបាន: {e!r}")
+    await u.message.reply_text(
+        text, reply_markup=route_buttons(pos(end[0], end[1]), pos(start[0], start[1]) if start else None))
+
+
+def live_seconds(loc):
+    p = loc.live_period
+    return p.total_seconds() if hasattr(p, "total_seconds") else p
+
+
+def meet_data(c):
+    return c.chat_data.setdefault("meet", {"card": None, "waiting": {}, "left": set(), "edited": 0})
+
+
+def live_card(c):
+    """អត្ថបទ និងប៊ូតុងនៃកាត Live រួមរបស់ក្រុម"""
+    meet, lives, now = meet_data(c), c.chat_data.setdefault("live", {}), time.time()
+    for uid, v in list(lives.items()):
+        if v["until"] and v["until"] <= now:
+            lives.pop(uid)
+    lines = ["👥 Live Location រួមគ្នា", ""]
+    lines += [f"🔴 {v['name']}" for v in lives.values()]
+    lines += [f"⏳ {name} (រង់ចាំចែកទីតាំង)" for uid, name in meet["waiting"].items() if uid not in lives]
+    if len(lines) == 2:
+        lines.append("មិនទាន់មានអ្នកចូលរួមទេ")
+    lines += ["", "ចូលរួម៖ 📎 → Location → Share My Live Location",
+              f"🕒 {dt.datetime.now(TZ):%H:%M:%S}"]
+    buttons = [[InlineKeyboardButton("✋ ចូលរួម", callback_data="live:join"),
+                InlineKeyboardButton("🚪 ចាកចេញ", callback_data="live:leave")]]
+    buttons += [[InlineKeyboardButton(f"📍 ទៅរក {v['name']}", url=maps_url(v["dest"]))]
+                for v in list(lives.values())[:20]]
+    buttons.append([InlineKeyboardButton("🔄 ធ្វើបច្ចុប្បន្នភាព", callback_data="live:refresh")])
+    return fit("\n".join(lines)), InlineKeyboardMarkup(buttons)
+
+
+async def post_live_card(c, chat_id):
+    text, markup = live_card(c)
+    card = await c.bot.send_message(chat_id, text, reply_markup=markup)
+    meet_data(c).update(card=card.message_id, edited=time.time())
+
+
+async def update_live_card(c, chat_id, force=False):
+    meet = meet_data(c)
+    if not meet["card"]:
+        return await post_live_card(c, chat_id)
+    if not force and time.time() - meet["edited"] < 30:  # ដែនកំណត់ Telegram
+        return
+    meet["edited"] = time.time()
+    text, markup = live_card(c)
+    try:
+        await c.bot.edit_message_text(text, chat_id, meet["card"], reply_markup=markup)
+    except Exception as e:
+        if "not found" in str(e).lower():  # កាតត្រូវបានលុប
+            await post_live_card(c, chat_id)
+        else:
+            print(f"[live] {e!r}")
+
+
+async def on_live(u, c):
+    msg, user = u.effective_message, u.effective_user
+    loc, meet = msg.location, meet_data(c)
+    lives = c.chat_data.setdefault("live", {})
+    if not loc.live_period:  # ឈប់ចែករំលែក
+        if lives.get(user.id, {}).get("msg_id") == msg.message_id:
+            lives.pop(user.id)
+            meet["waiting"].pop(user.id, None)
+            await update_live_card(c, msg.chat_id, force=True)
+        return
+    if not u.edited_message:  # ចែកថ្មី = ចង់ចូលរួមម្តងទៀត
+        meet["left"].discard(user.id)
+    elif user.id in meet["left"]:
+        return
+    seconds = live_seconds(loc)
+    until = None if seconds >= FOREVER else msg.date.timestamp() + seconds
+    is_new = lives.get(user.id, {}).get("msg_id") != msg.message_id
+    lives[user.id] = {"msg_id": msg.message_id, "name": user.full_name,
+                      "dest": pos(loc.latitude, loc.longitude), "until": until}
+    meet["waiting"].pop(user.id, None)
+    await update_live_card(c, msg.chat_id, force=is_new)
+
+
+async def live_cmd(u, c):
+    await post_live_card(c, u.effective_chat.id)
+
+
+async def live_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q, chat, user = u.callback_query, u.effective_chat, u.effective_user
+    allowed = allowed_chat_ids()
+    if chat.type != "private" and allowed and chat.id not in allowed:
+        return await q.answer()
+    meet, lives = meet_data(c), c.chat_data.setdefault("live", {})
+    meet["card"] = q.message.message_id
+    action = q.data.split(":")[1]
+    if action == "join":
+        meet["left"].discard(user.id)
+        if user.id in lives:
+            await q.answer("អ្នកបានចូលរួមរួចហើយ ✅")
+        else:
+            meet["waiting"][user.id] = user.full_name
+            await q.answer("✅ ជំហានបន្ទាប់៖ ចុច 📎 → Location → Share My Live Location ក្នុងក្រុមនេះ",
+                           show_alert=True)
+    elif action == "leave":
+        meet["left"].add(user.id)
+        meet["waiting"].pop(user.id, None)
+        lives.pop(user.id, None)
+        await q.answer("បានដកឈ្មោះចេញ។ ដើម្បីឈប់ចែកទីតាំង សូមចុច Stop Sharing ផងដែរ",
+                       show_alert=True)
+    else:
+        await q.answer("បានធ្វើបច្ចុប្បន្នភាព")
+    await update_live_card(c, chat.id, force=True)
 
 
 async def on_location(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    msg = u.effective_message
+    if not msg or not u.effective_user:
+        return
+    loc = msg.location
+    if u.edited_message:  # ការផ្លាស់ទីរបស់ live location
+        return await on_live(u, c)
     key = (u.effective_chat.id, u.effective_user.id)
     now = dt.datetime.now(dt.timezone.utc)
     w = WAIT_LOC.pop(key, None)
     sh = WAIT_SHARE.pop(key, None)
-    loc = u.message.location
     if w and (now - w).total_seconds() <= 300:
         try:
-            await u.message.reply_text(await weather_at(loc.latitude, loc.longitude))
+            await msg.reply_text(await weather_at(loc.latitude, loc.longitude))
         except Exception as e:
             print(f"[អាកាសធាតុ] ទីតាំងបរាជ័យ: {e!r}")
-            await u.message.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
+            await msg.reply_text("មិនអាចទាញអាកាសធាតុបានទេ 😢")
         return
+    if loc.live_period:
+        return await on_live(u, c)
     if sh and (now - sh).total_seconds() <= 300:
-        link = await short_url(f"https://maps.google.com/?q={loc.latitude:.5f},{loc.longitude:.5f}")
-        await u.message.reply_text(
-            f"📍 {u.effective_user.first_name} បានចែករំលែកទីតាំង\n"
-            f"🗺 {link}",
-            disable_web_page_preview=True)
+        name = u.effective_user.full_name
+        address = await reverse_name(loc.latitude, loc.longitude)
+        await u.effective_chat.send_venue(loc.latitude, loc.longitude, f"📍 {name}", address,
+                                          reply_markup=route_buttons(pos(loc.latitude, loc.longitude)))
 
 
 EX_CURRENCIES = [("KHR", "🇰🇭", "រៀលកម្ពុជា"), ("THB", "🇹🇭", "បាតថៃ"), ("VND", "🇻🇳", "ដុងវៀតណាម"),
@@ -848,7 +1383,7 @@ async def story(u, c):
         return await u.message.reply_text("🗑 លុបរឿងហើយ")
     if t:
         st.append(t)
-    await u.message.reply_text("📖 " + (" ".join(st) if st else "រឿងនៅទទេ! វាយ /story <ប្រយោគ> ដើម្បីចាប់ផ្តើម"))
+    await u.message.reply_text(fit("📖 " + (" ".join(st) if st else "រឿងនៅទទេ! វាយ /story <ប្រយោគ> ដើម្បីចាប់ផ្តើម")))
 
 
 POLL_GUIDE = (
@@ -936,7 +1471,7 @@ async def translate(u, c):
         d = await get_json("https://api.mymemory.translated.net/get", q=t, langpair=f"{src}|{target}")
         out = d["responseData"]["translatedText"]
         names = {"km": "ខ្មែរ", "th": "ថៃ", "en": "អង់គ្លេស"}
-        await u.message.reply_text(f"🌐 {names[src]} ➜ {names[target]}\n{out}")
+        await u.message.reply_text(fit(f"🌐 {names[src]} ➜ {names[target]}\n{out}"))
     except Exception:
         await u.message.reply_text("បកប្រែមិនបានទេ 😢")
 
@@ -964,7 +1499,7 @@ def safe_eval(n):
         return n.value
     if isinstance(n, ast.BinOp) and type(n.op) in OPS:
         l, r = safe_eval(n.left), safe_eval(n.right)
-        if isinstance(n.op, ast.Pow) and abs(r) > 100:
+        if isinstance(n.op, ast.Pow) and (abs(r) > 100 or abs(l) > 10**6):
             raise ValueError
         return OPS[type(n.op)](l, r)
     if isinstance(n, ast.UnaryOp) and type(n.op) in OPS:
@@ -1017,9 +1552,11 @@ async def _fire(ctx: ContextTypes.DEFAULT_TYPE):
 async def remind(u, c):
     try:
         mins = float(c.args[0])
+        if not 0 < mins <= 10080:
+            raise ValueError
         text = " ".join(c.args[1:]) or "ដល់ពេលហើយ!"
         c.job_queue.run_once(_fire, mins * 60, chat_id=u.effective_chat.id,
-                             data=f"⏰ {u.effective_user.first_name}: {text}")
+                             data=f"⏰ {u.effective_user.full_name}: {text}")
         await u.message.reply_text(f"✅ នឹងរំលឹកក្នុង {mins:g} នាទី")
     except Exception:
         await u.message.reply_text("ប្រើ /remind <នាទី> <អត្ថបទ>")
@@ -1028,6 +1565,8 @@ async def remind(u, c):
 async def timer(u, c):
     try:
         s = int(c.args[0])
+        if not 0 < s <= 86400:
+            raise ValueError
         c.job_queue.run_once(_fire, s, chat_id=u.effective_chat.id, data="⏳ អស់ម៉ោងហើយ! 🔔")
         await u.message.reply_text(f"⏳ ចាប់ផ្តើមរាប់ថយក្រោយ {s} វិនាទី")
     except Exception:
@@ -1048,7 +1587,7 @@ async def summary(u, c):
     if len(h) < 5:
         return await u.message.reply_text("សារមិនទាន់គ្រប់គ្រាន់សម្រាប់សង្ខេប")
     r = await ai("សង្ខេបការសន្ទនានេះជា ៣-៥ ចំណុច:\n" + "\n".join(h[-60:]))
-    await u.message.reply_text(r or f"📝 មានសារ {len(h)} ក្នុងអង្គចងចាំ (ត្រូវការ ANTHROPIC_API_KEY ដើម្បីសង្ខេប)")
+    await u.message.reply_text(fit(r) if r else f"📝 មានសារ {len(h)} ក្នុងអង្គចងចាំ (ត្រូវការ ANTHROPIC_API_KEY ដើម្បីសង្ខេប)")
 
 
 async def short_url(long):
@@ -1086,30 +1625,83 @@ async def wiki_results(lang, q, n=3):
     return out
 
 
-async def search(u, c):
-    q = args_text(c)
-    if not q:
-        return await u.message.reply_text("ប្រើ៖ /search <ពាក្យ>\nឧទាហរណ៍: /search អង្គរវត្ត")
+SEARCH_SYSTEM = (
+    "អ្នកជាជំនួយការស្វែងរក។ ស្វែងរកតាមអ៊ីនធឺណិត រួចឆ្លើយជាភាសាដែលអ្នកសួរប្រើ។ "
+    "ឆ្លើយចំតែអ្វីដែលបានសួរ៖ គោរពគ្រប់លក្ខខណ្ឌក្នុងសំណួរ (ពេលវេលា ទីកន្លែង ចំនួន តម្លៃ ។ល។) "
+    "បើសួររឿងរ៉ាវ ឬប្រវត្តិ ចូររៀបរាប់តែរឿងនោះតាមលំដាប់។ "
+    "មិនបន្ថែមព័ត៌មានដែលមិនបានសួរ មិនសួរបន្ត មិនដាក់តំណ មិនប្រើ Markdown។ "
+    "បើរកមិនឃើញ ឬមិនប្រាកដ ចូរប្រាប់ត្រង់ៗ កុំស្មាន។")
+
+
+async def ai_search(q):
+    """ស្វែងរកតាមវេបដោយ AI។ ត្រឡប់ (ចម្លើយ, [(ចំណងជើង, តំណ)])"""
+    if not AI_KEY:
+        return None, []
+    system = SEARCH_SYSTEM + f" ថ្ងៃនេះគឺ {dt.datetime.now(TZ):%Y-%m-%d}។"
     try:
-        results = await wiki_results("km", q)
-        lang = "ខ្មែរ"
-        if not results:
-            results = await wiki_results("en", q)
-            lang = "អង់គ្លេស"
+        async with httpx.AsyncClient(timeout=90) as cl:
+            if AI_PROVIDER == "gemini":
+                r = await cl.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{AI_MODEL}:generateContent",
+                    headers={"x-goog-api-key": AI_KEY},
+                    json={"systemInstruction": {"parts": [{"text": system}]},
+                          "contents": [{"role": "user", "parts": [{"text": q}]}],
+                          "tools": [{"google_search": {}}],
+                          "generationConfig": {"maxOutputTokens": 4000}})
+            else:
+                r = await cl.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers={"x-api-key": AI_KEY, "anthropic-version": "2023-06-01"},
+                    json={"model": AI_MODEL, "max_tokens": 4000, "system": system,
+                          "tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}],
+                          "messages": [{"role": "user", "content": q}]})
+        r.raise_for_status()
+        data = r.json()
+        sources = {}
+        if AI_PROVIDER == "gemini":
+            cand = data["candidates"][0]
+            text = "".join(p.get("text", "") for p in cand["content"]["parts"])
+            for g in cand.get("groundingMetadata", {}).get("groundingChunks", []):
+                w = g.get("web", {})
+                if w.get("uri"):
+                    sources[w["uri"]] = w.get("title") or "ប្រភព"
+        else:
+            blocks = data.get("content", [])
+            # យកតែអត្ថបទក្រោយការស្វែងរកចុងក្រោយ (រំលងសារ "ខ្ញុំនឹងស្វែងរក...")
+            last = max((i for i, x in enumerate(blocks) if x.get("type") == "web_search_tool_result"), default=-1)
+            answer = [x for x in blocks[last + 1:] if x.get("type") == "text"]
+            text = "".join(x.get("text", "") for x in answer)
+            for x in answer:
+                for ct in x.get("citations") or []:
+                    if ct.get("url"):
+                        sources[ct["url"]] = ct.get("title") or "ប្រភព"
+        return text.strip() or None, [(t, url) for url, t in sources.items()][:3]
+    except Exception as e:
+        print(f"[ស្វែងរក] {e!r}")
+        return None, []
+
+
+async def search(u, c):
+    q = args_text(c) or ((u.message.reply_to_message.text or "") if u.message.reply_to_message else "")
+    if not q:
+        return await u.message.reply_text("ប្រើ៖ /search <សំណួរ>\nឧទាហរណ៍: /search ប្រវត្តិអង្គរវត្តដោយសង្ខេប")
+    await u.effective_chat.send_action("typing")
+    text, sources = await ai_search(q)
+    if text:
+        buttons = [[InlineKeyboardButton(f"🔗 {t[:40]}", url=url)] for t, url in sources]
+        return await u.message.reply_text(fit(f"🔎 {text}"), disable_web_page_preview=True,
+                                          reply_markup=InlineKeyboardMarkup(buttons) if buttons else None)
+    # បម្រុង៖ Wikipedia លទ្ធផលតែមួយដែលត្រូវបំផុត
+    try:
+        results = await wiki_results("km", q, 1) or await wiki_results("en", q, 1)
     except Exception:
-        results, lang = [], ""
-    lines = [f"🔎 លទ្ធផលស្វែងរក: {q}", ""]
-    if results:
-        lines.append(f"📚 Wikipedia {lang}:")
-        for title, extract, link in results:
-            lines.append(f"• {title}")
-            if extract:
-                lines.append(f"  {extract}")
-            lines.append(f"  🔗 {await short_url(link)}")
-    else:
-        lines.append("📚 មិនមានលទ្ធផល Wikipedia")
-    lines += ["", f"🌐 Google: {await short_url('https://www.google.com/search?q=' + url_quote(q))}"]
-    await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
+        results = []
+    if not results:
+        return await u.message.reply_text("រកមិនឃើញចម្លើយសម្រាប់សំណួរនេះទេ 😢")
+    title, extract, link = results[0]
+    await u.message.reply_text(
+        f"📚 {title}\n{extract}", disable_web_page_preview=True,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔗 អានបន្ថែម", url=link)]]))
 
 
 def friendly_ai_error(msg):
@@ -1175,7 +1767,8 @@ async def on_new_member(u, c):
     t = DATA["welcome"].get(str(u.effective_chat.id), "សូមស្វាគមន៍ {name} មកកាន់ក្រុម! 🎉 វាយ /rules មើលច្បាប់")
     for m in u.message.new_chat_members:
         if not m.is_bot:
-            await u.message.reply_text(t.replace("{name}", m.first_name))
+            await u.message.reply_text(html.escape(t).replace("{name}", m.mention_html()),
+                                       parse_mode="HTML")
 
 
 async def birthday(u, c):
@@ -1185,7 +1778,7 @@ async def birthday(u, c):
         try:
             d, m = args_text(c).split("-")
             dt.date(2000, int(m), int(d))
-            b[str(u.effective_user.id)] = {"name": u.effective_user.first_name, "date": f"{int(d):02d}-{int(m):02d}"}
+            b[str(u.effective_user.id)] = {"name": u.effective_user.full_name, "date": f"{int(d):02d}-{int(m):02d}"}
             save()
             return await u.message.reply_text("🎂 បានកត់ត្រាថ្ងៃកំណើតរបស់អ្នក!")
         except Exception:
@@ -1197,7 +1790,7 @@ async def birthday(u, c):
 async def admin_list(u, c):
     a = await c.bot.get_chat_administrators(u.effective_chat.id)
     await u.message.reply_text("👮 អ្នកគ្រប់គ្រង\n" + "\n".join(
-        f"• {x.user.first_name}" + (f" (@{x.user.username})" if x.user.username else "") for x in a if not x.user.is_bot))
+        f"• {x.user.full_name}" + (f" (@{x.user.username})" if x.user.username else "") for x in a if not x.user.is_bot))
 
 
 async def report(u, c):
@@ -1212,35 +1805,28 @@ async def report(u, c):
 async def warn(u, c):
     if not await is_admin(u, c):
         return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
-    r = u.message.reply_to_message
-    if not r:
+    target = reply_target(u, c)
+    if not target:
         return await u.message.reply_text("Reply សមាជិកដែលចង់ព្រមាន")
-    k = f"{u.effective_chat.id}:{r.from_user.id}"
-    DATA["warns"][k] = DATA["warns"].get(k, 0) + 1
-    save()
-    n = DATA["warns"][k]
-    await u.message.reply_text(f"⚠️ {r.from_user.first_name} ត្រូវបានព្រមាន ({n}/3)")
-    if n >= 3:
-        DATA["warns"][k] = 0
-        save()
-        await c.bot.restrict_chat_member(u.effective_chat.id, r.from_user.id,
-                                         ChatPermissions(can_send_messages=False),
-                                         until_date=dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1))
-        await u.message.reply_text("🔇 បិទសំឡេង ១ ម៉ោង (ព្រមាន ៣ ដង)")
+    uid, name = target
+    n, muted = await add_warning(c.bot, u.effective_chat.id, uid)
+    await u.message.reply_text(f"⚠️ {name} ត្រូវបានព្រមាន ({n}/3)"
+                               + ("\n🔇 បិទសំឡេង ១ ម៉ោង (ព្រមាន ៣ ដង)" if muted else ""))
 
 
 async def mute(u, c):
     if not await is_admin(u, c):
         return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
-    r = u.message.reply_to_message
-    if not r:
+    target = reply_target(u, c)
+    if not target:
         return await u.message.reply_text("Reply សមាជិក រួចវាយ /mute <នាទី>")
-    mins = int(c.args[0]) if c.args and c.args[0].isdigit() else 10
+    uid, name = target
+    mins = min(max(int(c.args[0]), 1), 43200) if c.args and c.args[0].isdigit() else 10
     try:
-        await c.bot.restrict_chat_member(u.effective_chat.id, r.from_user.id,
+        await c.bot.restrict_chat_member(u.effective_chat.id, uid,
                                          ChatPermissions(can_send_messages=False),
                                          until_date=dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=mins))
-        await u.message.reply_text(f"🔇 {r.from_user.first_name} ត្រូវបានបិទសំឡេង {mins} នាទី")
+        await u.message.reply_text(f"🔇 {name} ត្រូវបានបិទសំឡេង {mins} នាទី")
     except Exception:
         await u.message.reply_text("ធ្វើមិនបាន (Bot ត្រូវតែជា admin)")
 
@@ -1266,6 +1852,25 @@ BLESSINGS = ["ជូនពរឱ្យមានសុខភាពល្អ ស�
              "ជូនពរឱ្យរាល់ហេតុការណ៍ប្រែទៅជាល្អ 🌸"]
 
 
+async def khmer_news_block(n=4):
+    items = []
+    for _, url in KH_FEEDS:
+        try:
+            items += await feed_items(url, n)
+        except Exception as e:
+            print(f"[ព័ត៌មានខ្មែរ] មិនអាចទាញ {url}: {e!r}")
+    if not items:
+        return ""
+    body = None
+    if AI_KEY:
+        body = await ai("សង្ខេបព័ត៌មានខាងក្រោមជាភាសាខ្មែរ ជាចំណុចខ្លីៗ ៤ ចំណុច ចំណុចមួយមួយប្រយោគ "
+                        "ផ្អែកតែលើអត្ថបទនេះ មិនដាក់តំណ៖\n" + "\n".join(f"- {t}. {d}" for t, d in items[:n]),
+                        system="អ្នកជាអ្នកសង្ខេបព័ត៌មានដោយអព្យាក្រឹត។")
+    if not body:
+        body = "\n".join(f"• {t}" for t, _ in items[:n])
+    return "\n🇰🇭 ព័ត៌មានខ្មែរ\n" + body[:1200]
+
+
 async def build_daily(chat_id):
     doy = dt.datetime.now(TZ).timetuple().tm_yday
     g = GREETINGS[doy % len(GREETINGS)]
@@ -1288,17 +1893,20 @@ async def build_daily(chat_id):
         parts.append("\n" + "\n".join(cal_lines))
     except Exception:
         pass
+    kh = await khmer_news_block()
+    if kh:
+        parts.append(kh)
     try:
         items = await rss("https://feeds.bbci.co.uk/news/world/rss.xml", 3)
         titles = await asyncio.gather(*[to_km(t) for t, _ in items])
-        parts.append("\n📰 ព័ត៌មាន\n" + "\n".join(f"• {t}" for t in titles))
+        parts.append("\n🌍 ព័ត៌មានអន្តរជាតិ\n" + "\n".join(f"• {t}" for t in titles))
     except Exception:
         pass
     today_s = dt.datetime.now(TZ).strftime("%d-%m")
     bd = [v["name"] for v in DATA["birthdays"].get(str(chat_id), {}).values() if v["date"] == today_s]
     if bd:
         parts.append("\n🎂 ជូនពរថ្ងៃកំណើត: " + ", ".join(bd) + " 🎉")
-    return "\n".join(parts)
+    return fit("\n".join(parts))
 
 
 async def daily_job(ctx: ContextTypes.DEFAULT_TYPE):
@@ -2167,6 +2775,7 @@ def queue_delete(chat_id, msg_id, seconds):
 async def sweep_deletes(ctx: ContextTypes.DEFAULT_TYPE):
     now = time.time()
     q = DATA.get("pending_del", [])
+    size = len(q)
     due = [x for x in q if x[2] <= now]
     if not due:
         return
@@ -2185,7 +2794,7 @@ async def sweep_deletes(ctx: ContextTypes.DEFAULT_TYPE):
                 keep.append([chat_id, msg_id, now + 60, tries + 1])
             else:
                 print(f"[លុបសារ] បោះបង់ {msg_id} ក្នុងក្រុម {chat_id}: {e!r}")
-    DATA["pending_del"] = keep
+    DATA["pending_del"] = keep + q[size:]  # រក្សាសារដែលចូលបញ្ជីពេលកំពុងលុប
     save()
 
 
@@ -2216,12 +2825,12 @@ async def inactive_sweep(ctx: ContextTypes.DEFAULT_TYPE):
 async def schedule_delete(u: Update, c: ContextTypes.DEFAULT_TYPE):
     """សារសមាជិកក្នុងក្រុម លុបបន្ទាប់ពី 24 ម៉ោង និងកត់ត្រាសកម្មភាពចុងក្រោយ"""
     msg, chat, user = u.effective_message, u.effective_chat, u.effective_user
-    if not msg or chat.type not in ("group", "supergroup"):
+    if not msg or u.edited_message or chat.type not in ("group", "supergroup"):
         return
     queue_delete(chat.id, msg.message_id, MEMBER_DELETE_SECONDS)
     if user and not user.is_bot:
         DATA.setdefault("seen", {}).setdefault(str(chat.id), {})[str(user.id)] = {
-            "t": time.time(), "name": user.first_name}
+            "t": time.time(), "name": user.full_name}
         save()
 
 
@@ -2490,7 +3099,7 @@ async def guard(u: Update, c: ContextTypes.DEFAULT_TYPE):
             return
         if not OWNER_ID and text.startswith("/chatid"):
             return  # ដំបូង ត្រូវដឹង ID របស់អ្នក
-        if msg:
+        if msg and not u.edited_message:
             await msg.reply_text("🔒 Bot នេះប្រើបានតែក្នុងក្រុមដែលបានអនុញ្ញាតប៉ុណ្ណោះ")
         raise ApplicationHandlerStop
     allowed = allowed_chat_ids()
@@ -2505,7 +3114,7 @@ async def guard(u: Update, c: ContextTypes.DEFAULT_TYPE):
 
 HELP = "\n".join([
     "🤖 Koval Bot - បញ្ជី Command",
-    "😄 ជជែក: /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact",
+    "😄 ជជែក: /fun /hello /joke /riddle /quote /roast /compliment /truth /dare /wouldyou /fact",
     "⚽ កីឡា: /sport",
     "🍲 ម្ហូប: /food",
     "🩺 សុខភាព: /health /exercise /diet /bmr",
@@ -2513,7 +3122,7 @@ HELP = "\n".join([
     "🔮 ហោរាសាស្ត្រ: /horoscope",
     "💹 Forex: /forex",
     "🎮 ល្បែង: /quiz /guess /dice /coin /rps /wordgame /math /story /poll /rank /reveal",
-    "🛠 ឧបករណ៍: /location /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask",
+    "🛠 ឧបករណ៍: /location /route /live /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask",
     "👥 ក្រុម: /rules /welcome /birthday /admin /report /warn /mute /stats /daily /help",
 ])
 
@@ -2538,23 +3147,38 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if not m or not m.text:
         return
     if u.effective_chat.type in ("group", "supergroup") and has_link(m):
-        if not await is_admin(u, c):
+        # មិនព្រមាន admin អនាមិក និង channel ដែលភ្ជាប់ជាមួយក្រុម
+        anon_admin = m.sender_chat and m.sender_chat.id == u.effective_chat.id
+        if not anon_admin and not m.is_automatic_forward and not await is_admin(u, c):
             try:
                 await m.delete()
             except Exception:
                 pass
-            return await c.bot.send_message(u.effective_chat.id,
-                f"⛔ {u.effective_user.first_name} មិនអនុញ្ញាតឱ្យផ្ញើតំណក្នុងក្រុមទេ")
+            usr = u.effective_user
+            if m.sender_chat:  # ផ្ញើក្នុងនាម channel
+                return await c.bot.send_message(u.effective_chat.id,
+                    f"⛔ {m.sender_chat.title} មិនអនុញ្ញាតឱ្យផ្ញើតំណក្នុងក្រុមទេ")
+            n, muted = await add_warning(c.bot, u.effective_chat.id, usr.id)
+            notice = await c.bot.send_message(
+                u.effective_chat.id,
+                f"⛔ {usr.mention_html()} មិនអនុញ្ញាតឱ្យផ្ញើតំណក្នុងក្រុមទេ\n⚠️ ព្រមាន ({n}/3)"
+                + ("\n🔇 បិទសំឡេង ១ ម៉ោង" if muted else ""),
+                parse_mode="HTML")
+            offenders = c.chat_data.setdefault("link_offenders", {})
+            offenders[notice.message_id] = (usr.id, usr.full_name)
+            while len(offenders) > 100:
+                offenders.pop(next(iter(offenders)))
+            return
     cid, usr = str(u.effective_chat.id), u.effective_user
     if u.effective_chat.type in ("group", "supergroup"):
         if cid not in DATA["daily"] and cid not in DATA.get("daily_off", {}):
             DATA["daily"][cid] = True
             save()
-    st = DATA["stats"].setdefault(cid, {}).setdefault(str(usr.id), {"name": usr.first_name, "n": 0})
+    st = DATA["stats"].setdefault(cid, {}).setdefault(str(usr.id), {"name": usr.full_name, "n": 0})
     st["n"] += 1
-    st["name"] = usr.first_name
+    st["name"] = usr.full_name
     h = HISTORY.setdefault(u.effective_chat.id, [])
-    h.append(f"{usr.first_name}: {m.text}")
+    h.append(f"{usr.full_name}: {m.text}")
     del h[:-200]
     if st["n"] % 20 == 0:
         save()
@@ -2563,14 +3187,19 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
         if m.text.strip().lower() == ans[0].lower():
             c.chat_data.pop("answer")
             add_score(u.effective_chat.id, usr, 2)
-            return await m.reply_text(f"✅ ត្រូវហើយ {usr.first_name}! (+2 ពិន្ទុ)")
-        return await m.reply_text(f"❌ ខុសហើយ {usr.first_name}! ព្យាយាមម្តងទៀត ឬវាយ /reveal ដើម្បីមើលចម្លើយ")
+            return await m.reply_text(f"✅ ត្រូវហើយ {usr.full_name}! (+2 ពិន្ទុ)")
+        if m.reply_to_message and m.reply_to_message.from_user and m.reply_to_message.from_user.id == c.bot.id:
+            return await m.reply_text(f"❌ ខុសហើយ {usr.full_name}! ព្យាយាមម្តងទៀត ឬវាយ /reveal ដើម្បីមើលចម្លើយ")
     me = c.bot.username
     replied = m.reply_to_message and m.reply_to_message.from_user and m.reply_to_message.from_user.id == c.bot.id
     if u.effective_chat.type == "private" or f"@{me}".lower() in m.text.lower() or replied:
         q = m.text.replace(f"@{me}", "").strip()
-        r = await ai(q)
-        await m.reply_text(r or random.choice(["😄 ហ៊ាស! ខ្ញុំនៅទីនេះ វាយ /help មើលអ្វីដែលខ្ញុំអាចធ្វើបាន",
+        recent = "\n".join(h[-12:-1])
+        r = await ai(f"ការសន្ទនាថ្មីៗ៖\n{recent}\n\nឆ្លើយទៅ {usr.full_name}៖ {q}",
+                     system=SYSTEM + " ប្រើពាក្យពេចន៍ថ្មីៗ កុំឆ្លើយជាន់ទម្រង់ដដែល។")
+        if r:
+            h.append(f"Koval: {r}")
+        await m.reply_text(fit(r) if r else random.choice(["😄 ហ៊ាស! ខ្ញុំនៅទីនេះ វាយ /help មើលអ្វីដែលខ្ញុំអាចធ្វើបាន",
                                                "🤖 ហៅខ្ញុំមែនទេ? សាកវាយ /joke ឬ /quiz មើល!"]))
 
 
@@ -2603,8 +3232,8 @@ COMMANDS = {
     "timer": timer, "time": time_cmd, "summary": summary, "search": search, "ask": ask,
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
-    "reveal": reveal,
-    "stock": stock, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "chatid": chatid, "checkdel": checkdel, "checkprivacy": checkprivacy_cmd, "testdaily": testdaily_cmd, "activity": activity_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "reveal": reveal, "fun": fun_cmd,
+    "stock": stock, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "route": route, "live": live_cmd, "chatid": chatid, "checkdel": checkdel, "checkprivacy": checkprivacy_cmd, "testdaily": testdaily_cmd, "activity": activity_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
@@ -2620,6 +3249,14 @@ def allowed_chat_ids():
 
 
 
+SLOW_COMMANDS = {"ask", "search", "news", "tech", "sport", "summary", "stock", "today", "trend", "daily"}
+
+
+async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
+    print(f"[កំហុស] {ctx.error!r}")
+    traceback.print_exception(type(ctx.error), ctx.error, ctx.error.__traceback__)
+
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("សូមកំណត់ BOT_TOKEN (export BOT_TOKEN=xxxx)")
@@ -2631,11 +3268,15 @@ def main():
            .build())
     app.add_handler(MessageHandler(filters.ALL, guard), group=-1)
     for name, fn in COMMANDS.items():
-        app.add_handler(CommandHandler(name, fn))
+        app.add_handler(CommandHandler(name, fn, filters=filters.UpdateType.MESSAGE,
+                                       block=name not in SLOW_COMMANDS))
     app.add_handler(MessageHandler(filters.StatusUpdate.NEW_CHAT_MEMBERS, on_new_member))
     app.add_handler(MessageHandler(filters.LOCATION, on_location))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(CallbackQueryHandler(live_button, pattern="^live:"))
+    app.add_handler(CallbackQueryHandler(fun_button, pattern="^fun:"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text, block=False))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS, schedule_delete), group=1)
+    app.add_error_handler(on_error)
     app.job_queue.run_daily(daily_job, dt.time(7, 0, tzinfo=TZ))
     app.job_queue.run_daily(inactive_sweep, dt.time(6, 0, tzinfo=TZ))
     app.job_queue.run_repeating(sweep_deletes, interval=30, first=15)
