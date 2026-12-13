@@ -19,12 +19,12 @@ import os
 import random
 import re
 import xml.etree.ElementTree as ET
-from urllib.parse import quote as url_quote
+from urllib.parse import quote as url_quote, urlparse
 from zoneinfo import ZoneInfo
 
 import html
 import httpx
-from telegram import ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, ChatPermissions, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (ApplicationHandlerStop, Application, CallbackQueryHandler, CommandHandler, ContextTypes, Defaults,
                           ExtBot, MessageHandler, filters)
 
@@ -622,6 +622,11 @@ FUN = {  # kind: (ស្លាក, ក្បាលសារ, បញ្ជី, �
 }
 
 
+FUN_WORDS = {"កំប្លែង": "joke", "ប្រស្នា": "riddle", "ចំណេះដឹង": "fact", "ពាក្យពេចន៍": "quote",
+             "truth": "truth", "dare": "dare", "ជ្រើសរើស": "wouldyou", "roast": "roast",
+             "សរសើរ": "compliment", "សួស្តី": "hello"}
+
+
 def item_id(item):
     return hashlib.md5(str(item).encode()).hexdigest()[:10]
 
@@ -679,9 +684,7 @@ async def play(u, c, kind):
         text = f"{head}{q}\n(ឆ្លើយក្នុងក្រុមបាន! ឬ /reveal)"
     else:
         text = head + item.replace("{n}", who.full_name)
-    buttons = InlineKeyboardMarkup([[InlineKeyboardButton("🔁 មួយទៀត", callback_data=f"fun:{kind}"),
-                                     InlineKeyboardButton("🎲 ផ្សេងទៀត", callback_data="fun:menu")]])
-    await c.bot.send_message(chat_id, text, reply_markup=buttons)
+    await c.bot.send_message(chat_id, text)
 
 
 def fun_menu():
@@ -691,7 +694,7 @@ def fun_menu():
 
 
 async def fun_cmd(u, c):
-    await u.effective_chat.send_message("🎉 ចង់លេងអី? ចុចជ្រើសបានតាមចិត្ត", reply_markup=fun_menu())
+    await u.effective_chat.send_message("🎉 ចង់លេងអី? ចុចជ្រើសបានតាមចិត្ត\n💡 ឬវាយពាក្យផ្ទាល់៖ កំប្លែង • ប្រស្នា • ចំណេះដឹង • សរសើរ", reply_markup=fun_menu())
 
 
 async def fun_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -956,85 +959,17 @@ FOREVER = 0x7FFFFFFF  # live location គ្មានកំណត់ពេល
 async def share_location_cmd(u, c):
     WAIT_SHARE[(u.effective_chat.id, u.effective_user.id)] = dt.datetime.now(dt.timezone.utc)
     await u.message.reply_text(
-        "📍 ចែករំលែកទីតាំង (ក្នុង ៥ នាទី)\n"
-        "• ទីតាំងបច្ចុប្បន្ន៖ 📎 → Location → Send My Current Location\n"
-        "• ទីតាំងផ្ទាល់៖ 📎 → Location → Share My Live Location\n\n"
-        "🛣 គូសផ្លូវ៖\n"
-        "/route ផ្សារធំថ្មី | អង្គរវត្ត\n"
-        "/route អង្គរវត្ត (ចេញពីកន្លែងអ្នក)\n"
-        "ឬ reply លើ pin ណាមួយ រួចវាយ /route <គោលដៅ>\n\n"
-        "👥 /live បើកកាត Live រួមគ្នា មានប៊ូតុងចូលរួម")
+        "📍 សូមចែករំលែកទីតាំងរបស់អ្នក ក្នុង ៥ នាទី៖\n"
+        "ចុច 📎 → Location → Send Current Location")
 
 
-def maps_url(dest, origin=None, mode="driving"):
-    """តំណ Google Maps គូសផ្លូវ។ បើគ្មាន origin វាប្រើទីតាំងអ្នកចុច"""
-    url = f"https://www.google.com/maps/dir/?api=1&destination={url_quote(dest)}&travelmode={mode}"
-    return url + (f"&origin={url_quote(origin)}" if origin else "")
+def maps_url(dest):
+    """តំណ Google Maps ពីទីតាំងអ្នកចុច ទៅកាន់ dest"""
+    return f"https://www.google.com/maps/dir/?api=1&destination={url_quote(dest)}&travelmode=driving"
 
 
 def pos(lat, lon):
     return f"{lat:.6f},{lon:.6f}"
-
-
-def route_buttons(dest, origin=None):
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton("🚗 ឡាន", url=maps_url(dest, origin)),
-        InlineKeyboardButton("🛵 ម៉ូតូ", url=maps_url(dest, origin, "two-wheeler")),
-        InlineKeyboardButton("🚶 ដើរ", url=maps_url(dest, origin, "walking"))]])
-
-
-async def geocode(q):
-    """ឈ្មោះកន្លែង ឬ "lat,lon" -> (lat, lon, ឈ្មោះ) ឬ None"""
-    m = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*", q)
-    if m:
-        lat, lon = float(m.group(1)), float(m.group(2))
-        return (lat, lon, q.strip()) if abs(lat) <= 90 and abs(lon) <= 180 else None
-    try:
-        r = await get_json("https://nominatim.openstreetmap.org/search", q=q, format="json",
-                           limit=1, **{"accept-language": "km,en"})
-        if r:
-            return float(r[0]["lat"]), float(r[0]["lon"]), q.strip()
-    except Exception as e:
-        print(f"[ផ្លូវ] រកកន្លែងមិនបាន {q}: {e!r}")
-    return None
-
-
-async def route(u, c):
-    raw = args_text(c)
-    r = u.message.reply_to_message
-    pin = r.location if r else None
-    parts = [x.strip() for x in raw.split("|") if x.strip()]
-    if not parts and not pin:
-        return await u.message.reply_text(
-            "ប្រើ៖\n/route ចំណុចចេញ | គោលដៅ\n/route គោលដៅ\nឬ reply លើ pin រួចវាយ /route")
-    if not parts:  # reply pin តែប៉ុណ្ណោះ -> ទៅកាន់ pin នោះ
-        return await u.message.reply_text("🛣 ផ្លូវទៅកាន់ pin នេះ (ចេញពីកន្លែងអ្នក)",
-                                          reply_markup=route_buttons(pos(pin.latitude, pin.longitude)))
-    points = []
-    for q in parts[:2]:
-        p = await geocode(q)
-        if not p:
-            return await u.message.reply_text(f"រកមិនឃើញ \"{q}\" ទេ 📍 សាកបន្ថែមឈ្មោះខេត្ត")
-        points.append(p)
-    start = (pin.latitude, pin.longitude, "pin ដែលបាន reply") if pin and len(points) == 1 else None
-    if len(points) == 2:
-        start = points[0]
-    end = points[-1]
-    if start:
-        await u.effective_chat.send_venue(start[0], start[1], "🅰 ចំណុចចេញ", start[2])
-    await u.effective_chat.send_venue(end[0], end[1], "🅱 គោលដៅ", end[2])
-    text = f"🛣 {start[2] if start else 'ទីតាំងអ្នក'} ➜ {end[2]}"
-    if start:
-        try:
-            d = await get_json("https://router.project-osrm.org/route/v1/driving/"
-                               f"{start[1]},{start[0]};{end[1]},{end[0]}", overview="false")
-            leg = d["routes"][0]
-            text += (f"\n📏 {leg['distance'] / 1000:,.1f} km"
-                     f"\n🚗 ប្រហែល {round(leg['duration'] / 60)} នាទី (មិនរាប់ការស្ទះ)")
-        except Exception as e:
-            print(f"[ផ្លូវ] គណនាចម្ងាយមិនបាន: {e!r}")
-    await u.message.reply_text(
-        text, reply_markup=route_buttons(pos(end[0], end[1]), pos(start[0], start[1]) if start else None))
 
 
 def live_seconds(loc):
@@ -1165,10 +1100,11 @@ async def on_location(u: Update, c: ContextTypes.DEFAULT_TYPE):
     if loc.live_period:
         return await on_live(u, c)
     if sh and (now - sh).total_seconds() <= 300:
-        name = u.effective_user.full_name
-        address = await reverse_name(loc.latitude, loc.longitude)
-        await u.effective_chat.send_venue(loc.latitude, loc.longitude, f"📍 {name}", address,
-                                          reply_markup=route_buttons(pos(loc.latitude, loc.longitude)))
+        link = await short_url(f"https://maps.google.com/?q={loc.latitude:.5f},{loc.longitude:.5f}")
+        await msg.reply_text(
+            f"📍 {u.effective_user.full_name} បានចែករំលែកទីតាំង\n"
+            f"🗺 {link}",
+            disable_web_page_preview=True)
 
 
 EX_CURRENCIES = [("KHR", "🇰🇭", "រៀលកម្ពុជា"), ("THB", "🇹🇭", "បាតថៃ"), ("VND", "🇻🇳", "ដុងវៀតណាម"),
@@ -1764,11 +1700,38 @@ async def on_new_member(u, c):
         DATA["daily"][cid] = True
         DATA.get("daily_off", {}).pop(cid, None)
         save()
-    t = DATA["welcome"].get(str(u.effective_chat.id), "សូមស្វាគមន៍ {name} មកកាន់ក្រុម! 🎉 វាយ /rules មើលច្បាប់")
-    for m in u.message.new_chat_members:
-        if not m.is_bot:
-            await u.message.reply_text(html.escape(t).replace("{name}", m.mention_html()),
-                                       parse_mode="HTML")
+    chat_id = u.effective_chat.id
+    humans = [m for m in u.message.new_chat_members if not m.is_bot]
+    if not humans:
+        return
+    try:
+        added_by_admin = u.effective_user.id not in {m.id for m in humans} and await is_admin(u, c)
+    except Exception:
+        added_by_admin = False
+    if not added_by_admin:
+        if enabled(chat_id, "raid"):
+            now = time.time()
+            joins = [t for t in RECENT_JOINS.get(chat_id, []) if now - t <= RAID_WINDOW]
+            joins += [now] * len(humans)
+            RECENT_JOINS[chat_id] = joins
+            if len(joins) >= RAID_JOINS:
+                await lock_chat(c.bot, chat_id, "មានសមាជិកចូលច្រើនខុសធម្មតា")
+        if str(chat_id) in DATA.get("locks", {}):  # ពេល lockdown មិនទទួលសមាជិកថ្មី
+            for m in humans:
+                try:
+                    await c.bot.ban_chat_member(chat_id, m.id, until_date=dt.datetime.now(dt.timezone.utc)
+                                                + dt.timedelta(seconds=LOCK_SECONDS))
+                except Exception as e:
+                    print(f"[lockdown] {e!r}")
+            return
+    for m in humans:
+        if added_by_admin or not enabled(chat_id, "captcha") or not await start_captcha(c.bot, chat_id, m):
+            await send_welcome(c.bot, chat_id, m)
+
+
+async def send_welcome(bot, chat_id, user):
+    t = DATA["welcome"].get(str(chat_id), "សូមស្វាគមន៍ {name} មកកាន់ក្រុម! 🎉 វាយ /rules មើលច្បាប់")
+    await bot.send_message(chat_id, html.escape(t).replace("{name}", user.mention_html()), parse_mode="HTML")
 
 
 async def birthday(u, c):
@@ -3122,8 +3085,9 @@ HELP = "\n".join([
     "🔮 ហោរាសាស្ត្រ: /horoscope",
     "💹 Forex: /forex",
     "🎮 ល្បែង: /quiz /guess /dice /coin /rps /wordgame /math /story /poll /rank /reveal",
-    "🛠 ឧបករណ៍: /location /route /live /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask",
+    "🛠 ឧបករណ៍: /location /live /calendar /translate /define /calc /convert /remind /timer /time /summary /search /ask",
     "👥 ក្រុម: /rules /welcome /birthday /admin /report /warn /mute /stats /daily /help",
+    "🛡 សុវត្ថិភាព (admin): /security /allow /disallow /blockword /lockdown",
 ])
 
 
@@ -3131,44 +3095,10 @@ async def help_cmd(u, c): await u.message.reply_text(HELP)
 
 
 # ---------------------------------------------------------------- text handler
-LINK_RE = re.compile(
-    r"(https?://|www\.|t\.me/|telegram\.me/|facebook\.com|fb\.com|fb\.watch|tiktok\.com|"
-    r"youtube\.com|youtu\.be|bit\.ly|\b[\w-]+\.(com|net|org|kh|io|co|me|info|xyz)\b)", re.I)
-
-
-def has_link(msg):
-    if LINK_RE.search(msg.text or ""):
-        return True
-    return any(e.type in ("url", "text_link") for e in (msg.entities or []))
-
-
 async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     m = u.message
     if not m or not m.text:
         return
-    if u.effective_chat.type in ("group", "supergroup") and has_link(m):
-        # មិនព្រមាន admin អនាមិក និង channel ដែលភ្ជាប់ជាមួយក្រុម
-        anon_admin = m.sender_chat and m.sender_chat.id == u.effective_chat.id
-        if not anon_admin and not m.is_automatic_forward and not await is_admin(u, c):
-            try:
-                await m.delete()
-            except Exception:
-                pass
-            usr = u.effective_user
-            if m.sender_chat:  # ផ្ញើក្នុងនាម channel
-                return await c.bot.send_message(u.effective_chat.id,
-                    f"⛔ {m.sender_chat.title} មិនអនុញ្ញាតឱ្យផ្ញើតំណក្នុងក្រុមទេ")
-            n, muted = await add_warning(c.bot, u.effective_chat.id, usr.id)
-            notice = await c.bot.send_message(
-                u.effective_chat.id,
-                f"⛔ {usr.mention_html()} មិនអនុញ្ញាតឱ្យផ្ញើតំណក្នុងក្រុមទេ\n⚠️ ព្រមាន ({n}/3)"
-                + ("\n🔇 បិទសំឡេង ១ ម៉ោង" if muted else ""),
-                parse_mode="HTML")
-            offenders = c.chat_data.setdefault("link_offenders", {})
-            offenders[notice.message_id] = (usr.id, usr.full_name)
-            while len(offenders) > 100:
-                offenders.pop(next(iter(offenders)))
-            return
     cid, usr = str(u.effective_chat.id), u.effective_user
     if u.effective_chat.type in ("group", "supergroup"):
         if cid not in DATA["daily"] and cid not in DATA.get("daily_off", {}):
@@ -3182,6 +3112,11 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
     del h[:-200]
     if st["n"] % 20 == 0:
         save()
+    word = m.text.strip().lower()
+    if word in FUN_WORDS:
+        return await play(u, c, FUN_WORDS[word])
+    if word == "លេង":
+        return await fun_cmd(u, c)
     ans = c.chat_data.get("answer")
     if ans:
         if m.text.strip().lower() == ans[0].lower():
@@ -3201,6 +3136,359 @@ async def on_text(u: Update, c: ContextTypes.DEFAULT_TYPE):
             h.append(f"Koval: {r}")
         await m.reply_text(fit(r) if r else random.choice(["😄 ហ៊ាស! ខ្ញុំនៅទីនេះ វាយ /help មើលអ្វីដែលខ្ញុំអាចធ្វើបាន",
                                                "🤖 ហៅខ្ញុំមែនទេ? សាកវាយ /joke ឬ /quiz មើល!"]))
+
+
+# ---------------------------------------------------------------- [16] សុវត្ថិភាពក្រុម
+FLOOD_MAX, FLOOD_SECONDS, FLOOD_MUTE = 5, 5, 10 * 60   # លើស ៥ សារក្នុង ៥ វិនាទី -> mute ១០ នាទី
+CAPTCHA_SECONDS = 120
+RAID_JOINS, RAID_FLOODERS, RAID_WINDOW = 8, 4, 60      # ចូល ៨ នាក់ ឬ flood ៤ នាក់ ក្នុង ៦០ វិនាទី
+LOCK_SECONDS = 10 * 60
+
+FEATURES = {"flood": "Anti-Flood", "link": "Anti-Link", "forward": "Anti-Forward",
+            "words": "Blocklist ពាក្យ", "captcha": "CAPTCHA", "raid": "Anti-Raid"}
+DEFAULT_BLOCK = ["ចុចលីងទទួលរង្វាន់", "ចុចតំណទទួលរង្វាន់", "ចុចទីនេះទទួលរង្វាន់", "ចំណេញ ១០០%",
+                 "free usdt", "free bitcoin", "claim your prize", "claim airdrop", "double your money",
+                 "crypto giveaway"]
+URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>]+|\b(?:[a-z0-9-]+\.)+(?:com|net|org|kh|io|co|me|info|xyz|ly|be|"
+                    r"gl|cc|top|vip|site|online|shop|app|link)\b(?:/[^\s<>]*)?", re.I)
+FLOOD, RECENT_FLOODERS, RECENT_JOINS = {}, {}, {}
+
+
+def sec(chat_id):
+    return DATA.setdefault("security", {}).setdefault(str(chat_id), {})
+
+
+def enabled(chat_id, feature):
+    return sec(chat_id).get(feature, True)
+
+
+def normalize(text):
+    """អក្សរតូច និងលុបតួអក្សរមើលមិនឃើញ (zero-width) ដែលប្រើដើម្បីគេចពី filter"""
+    return " ".join(re.sub("[\u200b-\u200f\u2060\ufeff]", "", text or "").lower().split())
+
+
+def has_word(text, word):
+    word = normalize(word)
+    if not word:
+        return False
+    if word.isascii():
+        return re.search(rf"(?<![a-z0-9]){re.escape(word)}(?![a-z0-9])", text) is not None
+    return word.replace(" ", "") in text.replace(" ", "")
+
+
+def message_links(msg):
+    links = URL_RE.findall(msg.text or msg.caption or "")
+    for e in list(msg.entities or []) + list(msg.caption_entities or []):
+        if e.type == "text_link":
+            links.append(e.url)
+    return links
+
+
+def domain_of(link):
+    try:
+        host = urlparse(link if "://" in link else "http://" + link).hostname or ""
+    except ValueError:
+        return ""
+    return host.lower().removeprefix("www.")
+
+
+def link_allowed(link, allowed):
+    host = domain_of(link)
+    return any(host == d or host.endswith("." + d) for d in allowed)
+
+
+def bad_forward(msg, chat_id):
+    """Forward ពី channel ឬក្រុមផ្សេង ដែលមិនក្នុងបញ្ជីអនុញ្ញាត"""
+    origin = getattr(msg, "forward_origin", None)
+    src = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+    if not src or src.id == chat_id:
+        return False
+    allowed = sec(chat_id).get("channels", [])
+    return str(src.id) not in allowed and (src.username or "").lower() not in allowed
+
+
+def violation(msg, chat_id):
+    """ត្រឡប់ (មូលហេតុ, ban ភ្លាមឬអត់) ឬ None"""
+    s = sec(chat_id)
+    if enabled(chat_id, "words"):
+        text = normalize(msg.text or msg.caption)
+        if any(has_word(text, w) for w in s.get("ban_words", [])):
+            return "ប្រើពាក្យហាមឃាត់ធ្ងន់", True
+        if any(has_word(text, w) for w in DEFAULT_BLOCK + s.get("words", [])):
+            return "ប្រើពាក្យហាមឃាត់ ឬសង្ស័យថាបោកប្រាស់", False
+    if enabled(chat_id, "forward") and bad_forward(msg, chat_id):
+        return "មិនអនុញ្ញាតឱ្យ forward ពី channel/ក្រុមផ្សេង", False
+    if enabled(chat_id, "link") and any(not link_allowed(x, s.get("domains", [])) for x in message_links(msg)):
+        return "មិនអនុញ្ញាតឱ្យផ្ញើតំណក្នុងក្រុម", False
+    return None
+
+
+def flood_hit(chat_id, user_id, msg):
+    """ត្រឡប់បញ្ជី message_id បើលើសកំណត់"""
+    now = time.time()
+    q = [x for x in FLOOD.get((chat_id, user_id), []) if now - x[0] <= FLOOD_SECONDS]
+    q.append((now, msg.message_id, msg.media_group_id or msg.message_id))  # album រាប់ជា ១
+    FLOOD[(chat_id, user_id)] = q
+    if len({x[2] for x in q}) <= FLOOD_MAX:
+        return []
+    FLOOD.pop((chat_id, user_id))
+    return [x[1] for x in q]
+
+
+async def remove(bot, chat_id, msg_id):
+    try:
+        await bot.delete_message(chat_id, msg_id)
+    except Exception as e:
+        print(f"[សុវត្ថិភាព] លុបមិនបាន {msg_id}: {e!r}")
+
+
+async def moderate(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    msg, chat, user = u.effective_message, u.effective_chat, u.effective_user
+    if not msg or not user or msg.is_automatic_forward or msg.new_chat_members or msg.left_chat_member:
+        return
+    if msg.sender_chat and msg.sender_chat.id == chat.id:  # admin អនាមិក
+        return
+    flooded = []
+    if enabled(chat.id, "flood") and not u.edited_message:
+        flooded = flood_hit(chat.id, user.id, msg)
+    bad = violation(msg, chat.id)
+    if not flooded and not bad:
+        return
+    try:
+        if await is_admin(u, c):
+            return
+    except Exception as e:
+        print(f"[សុវត្ថិភាព] ពិនិត្យ admin មិនបាន: {e!r}")
+        return
+
+    for mid in flooded or [msg.message_id]:
+        await remove(c.bot, chat.id, mid)
+
+    if msg.sender_chat:  # ផ្ញើក្នុងនាម channel
+        await c.bot.send_message(chat.id, f"⛔ {msg.sender_chat.title}៖ សារត្រូវបានលុប")
+        raise ApplicationHandlerStop
+
+    extra, parse = "", "HTML"
+    reason, ban = bad or ("ផ្ញើសារញឹកពេក", False)
+    try:
+        if ban:
+            await c.bot.ban_chat_member(chat.id, user.id)
+            extra = "🚫 បាន Ban"
+        elif flooded:
+            await c.bot.restrict_chat_member(chat.id, user.id, ChatPermissions(can_send_messages=False),
+                                             until_date=dt.datetime.now(dt.timezone.utc)
+                                             + dt.timedelta(seconds=FLOOD_MUTE))
+            extra = f"🔇 បិទសំឡេង {FLOOD_MUTE // 60} នាទី"
+        else:
+            n, muted = await add_warning(c.bot, chat.id, user.id)
+            extra = f"⚠️ ព្រមាន ({n}/3)" + ("\n🔇 បិទសំឡេង ១ ម៉ោង" if muted else "")
+    except Exception as e:
+        print(f"[សុវត្ថិភាព] ចាត់វិធានការមិនបាន: {e!r}")
+    notice = await c.bot.send_message(chat.id, f"⛔ {user.mention_html()} {reason}\n{extra}", parse_mode=parse)
+    offenders = c.chat_data.setdefault("link_offenders", {})
+    offenders[notice.message_id] = (user.id, user.full_name)
+    while len(offenders) > 100:
+        offenders.pop(next(iter(offenders)))
+
+    if flooded and enabled(chat.id, "raid"):
+        now = time.time()
+        who = RECENT_FLOODERS.setdefault(chat.id, {})
+        who[user.id] = now
+        if sum(now - t <= RAID_WINDOW for t in who.values()) >= RAID_FLOODERS:
+            await lock_chat(c.bot, chat.id, "មានការ spam ព្រមគ្នាច្រើននាក់")
+    raise ApplicationHandlerStop
+
+
+# ---- Lockdown
+async def lock_chat(bot, chat_id, reason):
+    locks = DATA.setdefault("locks", {})
+    cid = str(chat_id)
+    if cid in locks:
+        locks[cid]["until"] = time.time() + LOCK_SECONDS
+        save()
+        return True
+    try:
+        info = await bot.get_chat(chat_id)
+        old = info.permissions.to_dict() if info.permissions else {"can_send_messages": True}
+        await bot.set_chat_permissions(chat_id, ChatPermissions.no_permissions(),
+                                       use_independent_chat_permissions=True)
+    except Exception as e:
+        print(f"[lockdown] បិទក្រុមមិនបាន {chat_id}: {e!r}")
+        return False
+    locks[cid] = {"until": time.time() + LOCK_SECONDS, "perms": old}
+    save()
+    await bot.send_message(chat_id, f"🚨 LOCKDOWN៖ {reason}\nបិទការផ្ញើសារ {LOCK_SECONDS // 60} នាទី "
+                                    "(admin៖ /lockdown off ដើម្បីបើកវិញ)")
+    return True
+
+
+async def unlock_chat(bot, chat_id):
+    lock = DATA.get("locks", {}).get(str(chat_id))
+    if not lock:
+        return False
+    try:
+        await bot.set_chat_permissions(chat_id, ChatPermissions(**lock["perms"]),
+                                       use_independent_chat_permissions=True)
+    except Exception as e:
+        print(f"[lockdown] បើកក្រុមមិនបាន {chat_id}: {e!r}")
+        return False
+    DATA["locks"].pop(str(chat_id), None)
+    save()
+    await bot.send_message(chat_id, "✅ ស្ថានការណ៍ស្ងប់ហើយ ក្រុមបើកវិញ")
+    return True
+
+
+# ---- CAPTCHA
+async def kick(bot, chat_id, user_id):
+    await bot.ban_chat_member(chat_id, user_id)
+    await bot.unban_chat_member(chat_id, user_id)  # អាចចូលម្តងទៀតបាន
+
+
+async def start_captcha(bot, chat_id, user):
+    a, b = random.randint(2, 9), random.randint(2, 9)
+    choices = random.sample([n for n in range(4, 19) if n != a + b], 3) + [a + b]
+    random.shuffle(choices)
+    try:
+        await bot.restrict_chat_member(chat_id, user.id, ChatPermissions.no_permissions())
+    except Exception as e:
+        print(f"[captcha] គ្មានសិទ្ធិរឹតបន្តឹង: {e!r}")
+        return False
+    buttons = InlineKeyboardMarkup([[InlineKeyboardButton(str(n), callback_data=f"cap:{user.id}:{n}")
+                                     for n in choices]])
+    m = await bot.send_message(
+        chat_id, f"👋 {user.mention_html()} សូមបញ្ជាក់ថាអ្នកមិនមែនជា bot ក្នុង {CAPTCHA_SECONDS // 60} នាទី\n"
+                 f"🧮 {a} + {b} = ?", parse_mode="HTML", reply_markup=buttons)
+    DATA.setdefault("captcha", {})[f"{chat_id}:{user.id}"] = {
+        "answer": a + b, "msg": m.message_id, "until": time.time() + CAPTCHA_SECONDS, "tries": 0}
+    save()
+    return True
+
+
+async def captcha_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
+    q, chat, user = u.callback_query, u.effective_chat, u.effective_user
+    _, uid, choice = q.data.split(":")
+    if user.id != int(uid):
+        return await q.answer("ប៊ូតុងនេះមិនមែនសម្រាប់អ្នកទេ", show_alert=True)
+    key = f"{chat.id}:{uid}"
+    item = DATA.get("captcha", {}).get(key)
+    if not item:
+        return await q.answer("ផុតកំណត់ហើយ")
+    if int(choice) != item["answer"]:
+        item["tries"] += 1
+        save()
+        if item["tries"] < 3:
+            return await q.answer("❌ ខុស សាកម្តងទៀត", show_alert=True)
+        DATA["captcha"].pop(key)
+        save()
+        await q.answer("❌ ខុស ៣ ដង")
+        await remove(c.bot, chat.id, item["msg"])
+        return await kick(c.bot, chat.id, user.id)
+    lock = DATA.get("locks", {}).get(str(chat.id))
+    perms = ChatPermissions(**lock["perms"]) if lock else (await c.bot.get_chat(chat.id)).permissions
+    await c.bot.restrict_chat_member(chat.id, user.id, perms or ChatPermissions.all_permissions(),
+                                     use_independent_chat_permissions=True)
+    DATA["captcha"].pop(key, None)
+    save()
+    await q.answer("✅ ត្រឹមត្រូវ")
+    await remove(c.bot, chat.id, item["msg"])
+    await send_welcome(c.bot, chat.id, user)
+
+
+async def security_sweep(ctx: ContextTypes.DEFAULT_TYPE):
+    """Kick អ្នកដែលមិនផ្ទៀងផ្ទាត់ទាន់ពេល និងបើក lockdown ដែលផុតកំណត់"""
+    now = time.time()
+    for key, item in list(DATA.get("captcha", {}).items()):
+        if item["until"] > now:
+            continue
+        chat_id, user_id = (int(x) for x in key.split(":"))
+        DATA["captcha"].pop(key, None)
+        save()
+        await remove(ctx.bot, chat_id, item["msg"])
+        try:
+            await kick(ctx.bot, chat_id, user_id)
+        except Exception as e:
+            print(f"[captcha] kick មិនបាន {user_id}: {e!r}")
+    for cid, lock in list(DATA.get("locks", {}).items()):
+        if lock["until"] <= now:
+            await unlock_chat(ctx.bot, int(cid))
+
+
+# ---- commands (admin)
+async def security_cmd(u, c):
+    if not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
+    cid = u.effective_chat.id
+    if len(c.args) == 2 and c.args[0] in FEATURES and c.args[1] in ("on", "off"):
+        sec(cid)[c.args[0]] = c.args[1] == "on"
+        save()
+    lines = ["🛡 សុវត្ថិភាពក្រុម"]
+    lines += [f"{'✅' if enabled(cid, k) else '❌'} {name} ({k})" for k, name in FEATURES.items()]
+    lines += ["", "បើក/បិទ៖ /security flood off",
+              "អនុញ្ញាតតំណ/channel៖ /allow youtube.com ឬ /allow @channel",
+              "ដកចេញ៖ /disallow youtube.com",
+              "ពាក្យហាម៖ /blockword add ពាក្យ | ban ពាក្យ | del ពាក្យ | list",
+              "បិទក្រុមបន្ទាន់៖ /lockdown on | off",
+              "ហាម save/forward៖ /checkprivacy"]
+    await u.message.reply_text("\n".join(lines))
+
+
+async def allow_cmd(u, c):
+    if not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
+    s = sec(u.effective_chat.id)
+    removing = u.message.text.startswith("/disallow")
+    value = args_text(c).lower()
+    if value:
+        if value.startswith("@") or re.fullmatch(r"-?\d+", value):
+            key, value = "channels", value.lstrip("@")
+        elif "t.me/" in value:
+            return await u.message.reply_text("សម្រាប់ channel សូមប្រើ @username")
+        else:
+            key, value = "domains", domain_of(value)
+        if "." not in value and key == "domains":
+            return await u.message.reply_text("ប្រើ៖ /allow youtube.com ឬ /allow @channel")
+        items = s.setdefault(key, [])
+        if removing and value in items:
+            items.remove(value)
+        elif not removing and value not in items:
+            items.append(value)
+        save()
+    await u.message.reply_text(fit(f"✅ Domain អនុញ្ញាត៖ {', '.join(s.get('domains', [])) or '-'}\n"
+                                   f"📢 Channel អនុញ្ញាត៖ {', '.join(s.get('channels', [])) or '-'}"))
+
+
+async def blockword_cmd(u, c):
+    if not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ប៉ុណ្ណោះ")
+    s = sec(u.effective_chat.id)
+    action = c.args[0].lower() if c.args else "list"
+    word = normalize(" ".join(c.args[1:]))
+    if action in ("add", "ban", "del") and word:
+        for key in ("words", "ban_words"):
+            if word in s.get(key, []):
+                s[key].remove(word)
+        if action != "del":
+            s.setdefault("words" if action == "add" else "ban_words", []).append(word)
+        save()
+        return await u.message.reply_text("✅ បានកែបញ្ជីពាក្យ")
+    await u.message.reply_text(fit(f"🚫 លុប + ព្រមាន៖ {', '.join(s.get('words', [])) or '-'}\n"
+                                   f"⛔ Ban ភ្លាម៖ {', '.join(s.get('ban_words', [])) or '-'}\n"
+                                   f"📋 ពាក្យ scam មានស្រាប់៖ {', '.join(DEFAULT_BLOCK)}\n\n"
+                                   "ប្រើ៖ /blockword add|ban|del ពាក្យ"))
+
+
+async def lockdown_cmd(u, c):
+    if u.effective_chat.type == "private" or not await is_admin(u, c):
+        return await u.message.reply_text("⛔ សម្រាប់ admin ក្នុងក្រុមប៉ុណ្ណោះ")
+    a = args_text(c).lower()
+    if a == "on":
+        if not await lock_chat(c.bot, u.effective_chat.id, "admin បានបើក"):
+            await u.message.reply_text("ធ្វើមិនបាន (Bot ត្រូវមានសិទ្ធិ Restrict members)")
+    elif a == "off":
+        if not await unlock_chat(c.bot, u.effective_chat.id):
+            await u.message.reply_text("ក្រុមមិនបានបិទដោយ bot ទេ")
+    else:
+        await u.message.reply_text("ប្រើ៖ /lockdown on | off")
 
 
 # ---------------------------------------------------------------- auto delete
@@ -3233,7 +3521,9 @@ COMMANDS = {
     "rules": rules, "welcome": welcome, "birthday": birthday, "admin": admin_list, "report": report,
     "warn": warn, "mute": mute, "stats": stats, "daily": daily, "help": help_cmd, "start": help_cmd,
     "reveal": reveal, "fun": fun_cmd,
-    "stock": stock, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "route": route, "live": live_cmd, "chatid": chatid, "checkdel": checkdel, "checkprivacy": checkprivacy_cmd, "testdaily": testdaily_cmd, "activity": activity_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
+    "security": security_cmd, "allow": allow_cmd, "disallow": allow_cmd, "blockword": blockword_cmd,
+    "lockdown": lockdown_cmd,
+    "stock": stock, "calendar": calendar_cmd, "food": food_cmd, "forex": forex_cmd, "location": share_location_cmd, "live": live_cmd, "chatid": chatid, "checkdel": checkdel, "checkprivacy": checkprivacy_cmd, "testdaily": testdaily_cmd, "activity": activity_cmd, "horoscope": horoscope_cmd, "health": health_menu, "exercise": exercise, "diet": diet, "bmr": bmr,
 }
 
 
@@ -3252,6 +3542,16 @@ def allowed_chat_ids():
 SLOW_COMMANDS = {"ask", "search", "news", "tech", "sport", "summary", "stock", "today", "trend", "daily"}
 
 
+async def set_menu(app):
+    try:
+        await app.bot.set_my_commands([BotCommand(k, v) for k, v in (
+            ("fun", "🎉 លេងកម្សាន្ត"), ("live", "👥 Live Location រួមគ្នា"), ("location", "📍 ចែករំលែកទីតាំង"),
+            ("weather", "🌤 អាកាសធាតុ"), ("news", "📰 ព័ត៌មាន"), ("search", "🔎 ស្វែងរក"),
+            ("calendar", "🗓 ប្រតិទិនខ្មែរ"), ("help", "🤖 បញ្ជី Command ទាំងអស់"))])
+    except Exception as e:
+        print(f"[ម៉ឺនុយ] {e!r}")
+
+
 async def on_error(update, ctx: ContextTypes.DEFAULT_TYPE):
     print(f"[កំហុស] {ctx.error!r}")
     traceback.print_exception(type(ctx.error), ctx.error, ctx.error.__traceback__)
@@ -3265,8 +3565,11 @@ def main():
     defaults = Defaults(tzinfo=TZ, protect_content=True)
     app = (Application.builder()
            .bot(AutoDeleteBot(token=BOT_TOKEN, defaults=defaults))
+           .post_init(set_menu)
            .build())
-    app.add_handler(MessageHandler(filters.ALL, guard), group=-1)
+    app.add_handler(MessageHandler(filters.ALL, guard), group=-2)
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS, moderate), group=-1)
+    app.add_handler(CallbackQueryHandler(captcha_button, pattern="^cap:"))
     for name, fn in COMMANDS.items():
         app.add_handler(CommandHandler(name, fn, filters=filters.UpdateType.MESSAGE,
                                        block=name not in SLOW_COMMANDS))
@@ -3279,6 +3582,7 @@ def main():
     app.add_error_handler(on_error)
     app.job_queue.run_daily(daily_job, dt.time(7, 0, tzinfo=TZ))
     app.job_queue.run_daily(inactive_sweep, dt.time(6, 0, tzinfo=TZ))
+    app.job_queue.run_repeating(security_sweep, interval=15, first=10)
     app.job_queue.run_repeating(sweep_deletes, interval=30, first=15)
     print(f"[ការកំណត់] OWNER_ID={OWNER_ID} ក្រុមអនុញ្ញាត={sorted(allowed_chat_ids())}")
     print("Koval bot កំពុងដំណើរការ...")
