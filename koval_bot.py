@@ -8,6 +8,8 @@ import asyncio
 import hashlib
 import itertools
 import time
+import unicodedata
+from email.utils import parsedate_to_datetime
 import traceback
 import ast
 import csv
@@ -694,7 +696,14 @@ def fun_menu():
 
 
 async def fun_cmd(u, c):
-    await u.effective_chat.send_message("🎉 ចង់លេងអី? ចុចជ្រើសបានតាមចិត្ត\n💡 ឬវាយពាក្យផ្ទាល់៖ កំប្លែង • ប្រស្នា • ចំណេះដឹង • សរសើរ", reply_markup=fun_menu())
+    word = " ".join(c.args or []).strip().lower()  # /fun ប្រស្នា
+    if word:
+        kind = FUN_WORDS.get(word) or (word if word in FUN else None)
+        if word == "ចៃដន្យ":
+            kind = random.choice(list(FUN))
+        if kind:
+            return await play(u, c, kind)
+    await u.effective_chat.send_message("🎉 ចង់លេងអី? ចុចជ្រើសបានតាមចិត្ត\n💡 ឬវាយ៖\n/fun ប្រស្នា\n/fun សរសើរ\n/fun កំប្លែង\n/fun ចំណេះដឹង", reply_markup=fun_menu())
 
 
 async def fun_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
@@ -783,14 +792,45 @@ KH_FEEDS = [
             ("Khmer Breaking News", "https://kbn.news/feed")]
 
 
+def foreign_char(ch):
+    """តួអក្សរនៃភាសាផ្សេង (មិនមែនខ្មែរ ឬអង់គ្លេស)"""
+    if ord(ch) < 128 or "\u1780" <= ch <= "\u17ff" or "\u19e0" <= ch <= "\u19ff":
+        return False
+    if unicodedata.category(ch)[0] not in "LM":
+        return False
+    return not unicodedata.name(ch, "").startswith(("LATIN", "KHMER", "COMBINING", "VARIATION", "MODIFIER"))
+
+
+def is_clean(text):
+    return not any(foreign_char(ch) for ch in text)
+
+
+def strip_foreign(text):
+    return "".join(ch for ch in text if not foreign_char(ch))
+
+
 async def to_km(text):
     if any("\u1780" <= ch <= "\u17ff" for ch in text):
-        return text
+        return strip_foreign(text)
     try:
         d = await get_json("https://api.mymemory.translated.net/get", q=text[:450], langpair="en|km")
-        return d["responseData"]["translatedText"] or text
+        out = d["responseData"]["translatedText"]
+        # បើបកប្រែខូច (លាយភាសាផ្សេង ឬអស់ quota) ប្រើអង់គ្លេសដើមវិញ
+        if out and str(d.get("responseStatus", 200)) == "200" and is_clean(out):
+            return out
     except Exception:
-        return text
+        pass
+    return strip_foreign(text)
+
+
+async def ai_news(prompt, system=SYSTEM):
+    """សង្ខេបព័ត៌មានដោយ AI ដែលអនុញ្ញាតតែខ្មែរ និងអង់គ្លេស"""
+    system += " សរសេរតែភាសាខ្មែរ ឈ្មោះបរទេសសរសេរជាអង់គ្លេស ហាមប្រើអក្សរភាសាផ្សេងទាំងអស់។"
+    for _ in range(2):
+        r = await ai(prompt, system=system)
+        if not r or is_clean(r):
+            return r
+    return strip_foreign(r)
 
 
 async def feed_items(url, n=5):
@@ -815,7 +855,7 @@ async def digest(urls, n=5):
     if AI_KEY:
         prompt = ("សង្ខេបព័ត៌មានទាំងនេះជាភាសាខ្មែរ ជាចំណុចលម្អិត ៥ ចំណុច ពន្យល់ឱ្យច្បាស់ "
                   "(មិនដាក់តំណ ឬ URL):\n" + "\n".join(f"- {t}. {d}" for t, d in items[:12]))
-        r = await ai(prompt)
+        r = await ai_news(prompt)
         if r:
             return r
     titles = await asyncio.gather(*[to_km(t) for t, _ in items[:8]])
@@ -844,14 +884,28 @@ SPORT_LEAGUES = [("🏴 Premier League", "eng.1"), ("🇪🇸 La Liga", "esp.1")
                  ("🇫🇷 Ligue 1", "fra.1"), ("🏆 Champions League", "uefa.champions")]
 
 
+def news_date(raw):
+    try:
+        t = parsedate_to_datetime(raw).astimezone(TZ)
+    except Exception:
+        return "មិនបញ្ជាក់ថ្ងៃ"
+    return f"{kh_num(t.day)} {KH_MONTHS[t.month - 1]} {kh_num(t.year)} ម៉ោង {t:%H:%M}"
+
+
 async def sport(u, c):
-    body = await digest(["https://feeds.bbci.co.uk/sport/rss.xml"], 6)
+    today = dt.datetime.now(TZ).date()
+    try:
+        root = ET.fromstring(await get_text("https://feeds.bbci.co.uk/sport/rss.xml"))
+        items = root.findall(".//item")[:6]
+        titles = await asyncio.gather(*[to_km((i.findtext("title") or "").strip()) for i in items])
+        body = "\n\n".join(f"🗓 {news_date(i.findtext('pubDate') or '')}\n• {t}" for i, t in zip(items, titles))
+    except Exception as e:
+        print(f"[កីឡា] {e!r}")
+        body = "មិនអាចទាញព័ត៌មានបានទេ 😢"
     await u.message.reply_text(
-        "⚽ ព័ត៌មានកីឡា (សង្ខេប)\n\n" + body[:3300]
-        + "\n\n🔗 ព័ត៌មានបន្ថែម និងលទ្ធផល:\n"
-          "Soccerway: https://www.soccerway.com/\n"
-          "Thscore: https://www.thscore.com/\n"
-          "NowGoal: https://www.nowgoal.com/",
+        fit(f"⚽ ព័ត៌មានកីឡា\n📅 {kh_date_text(today).splitlines()[0]}\n\n{body}"
+            "\n\n🔗 លទ្ធផល៖\nSoccerway: https://www.soccerway.com/\n"
+            "Thscore: https://www.thscore.com/\nNowGoal: https://www.nowgoal.com/"),
         disable_web_page_preview=True)
 
 
@@ -1167,7 +1221,9 @@ async def gold(u, c):
         khr = (await get_json("https://open.er-api.com/v6/latest/USD"))["rates"]["KHR"]
     except Exception:
         return await u.message.reply_text("មិនអាចទាញអត្រាប្តូរប្រាក់បានទេ 😢")
-    out = ["💰 តម្លៃមាស ផ្លាសទីន និងប្រាក់", f"💱 1 USD = {khr:,.0f} រៀល"]
+    now = dt.datetime.now(TZ)
+    out = ["💰 តម្លៃមាស ផ្លាសទីន និងប្រាក់",
+           f"📅 {kh_date_text(now.date()).splitlines()[0]} ម៉ោង {now:%H:%M}", f"💱 1 USD = {khr:,.0f} រៀល"]
     for label, sym in METALS:
         try:
             oz = await metal_usd_oz(sym)
@@ -1826,11 +1882,11 @@ async def khmer_news_block(n=4):
         return ""
     body = None
     if AI_KEY:
-        body = await ai("សង្ខេបព័ត៌មានខាងក្រោមជាភាសាខ្មែរ ជាចំណុចខ្លីៗ ៤ ចំណុច ចំណុចមួយមួយប្រយោគ "
+        body = await ai_news("សង្ខេបព័ត៌មានខាងក្រោមជាភាសាខ្មែរ ជាចំណុចខ្លីៗ ៤ ចំណុច ចំណុចមួយមួយប្រយោគ "
                         "ផ្អែកតែលើអត្ថបទនេះ មិនដាក់តំណ៖\n" + "\n".join(f"- {t}. {d}" for t, d in items[:n]),
                         system="អ្នកជាអ្នកសង្ខេបព័ត៌មានដោយអព្យាក្រឹត។")
     if not body:
-        body = "\n".join(f"• {t}" for t, _ in items[:n])
+        body = "\n".join(f"• {strip_foreign(t)}" for t, _ in items[:n])
     return "\n🇰🇭 ព័ត៌មានខ្មែរ\n" + body[:1200]
 
 
@@ -2139,19 +2195,50 @@ def holiday_year_text(year, today):
     return "\n".join(lines)
 
 
+MONTH_NAMES = {name: i for i, name in enumerate(KH_MONTHS, 1)}
+MONTH_NAMES.update({"ធ្នូរ": 12, "កុម្ភះ": 2})
+for _i, _n in enumerate(("january", "february", "march", "april", "may", "june", "july", "august",
+                         "september", "october", "november", "december"), 1):
+    MONTH_NAMES[_n] = MONTH_NAMES[_n[:3]] = _i
+
+
+def holiday_month_text(month, year, today):
+    first = dt.date(year, month, 1)
+    last = dt.date(year + (month == 12), month % 12 + 1, 1) - dt.timedelta(days=1)
+    rows = [h for h in holidays_for(year) if h["start"] <= last and h["end"] >= first]
+    lines = [f"🎌 ថ្ងៃឈប់សម្រាក ខែ{KH_MONTHS[month - 1]} ឆ្នាំ{kh_num(year)}", ""]
+    for h in rows:
+        name, detail = HOLIDAY_INFO[h["key"]]
+        mark = "✅" if h["end"] < today else "🎉" if h["start"] <= today else "▫️"
+        approx = " (ប្រហាក់ប្រហែល)" if h["approx"] else ""
+        lines += [f"{mark} {hol_range_text(h)}{approx}", f"   {name}", f"   ↳ {detail}"]
+    if not rows:
+        lines.append("ខែនេះគ្មានថ្ងៃឈប់សម្រាកសាធារណៈទេ")
+        nxt = next_holiday(last)
+        if nxt:
+            lines.append(f"⏭ បន្ទាប់៖ {HOLIDAY_INFO[nxt['key']][0]} ({hol_range_text(nxt)})")
+    if year not in HOLIDAY_DATA:
+        lines += ["", "📌 ឆ្នាំនេះបង្ហាញតែថ្ងៃកំណត់ថេរ"]
+    lines += ["", "💡 ខែផ្សេង៖ /holiday Jan ឬ /holiday មករា"]
+    return "\n".join(lines)
+
+
 async def holiday(u, c):
     today = dt.datetime.now(TZ).date()
-    raw = args_text(c)
-    if raw:
-        if not raw.isdigit() or not (2000 <= int(raw) <= 2100):
-            return await u.message.reply_text("ប្រើ៖ /holiday ឬ /holiday ឆ្នាំ\nឧទាហរណ៍: /holiday 2027")
-        return await u.message.reply_text(fit(holiday_year_text(int(raw), today)))
-    await u.message.reply_text(fit(holiday_year_text(today.year, today)))
-    remaining = [h for h in holidays_for(today.year) if h["end"] >= today]
-    if len(remaining) <= 2:
-        await u.message.reply_text(fit(holiday_year_text(today.year + 1, today)))
-    else:
-        await u.message.reply_text(f"💡 មើលឆ្នាំក្រោយ៖ /holiday {today.year + 1}")
+    month, year, full_year = None, today.year, False
+    for word in args_text(c).lower().split():
+        word = word.removeprefix("ខែ")
+        if word in MONTH_NAMES:
+            month = MONTH_NAMES[word]
+        elif word.isdecimal() and 1 <= int(word) <= 12:
+            month = int(word)
+        elif word.isdecimal() and 2000 <= int(word) <= 2100:
+            year, full_year = int(word), True
+        else:
+            return await u.message.reply_text("ប្រើ៖ /holiday Dec | /holiday ធ្នូ | /holiday Jan 2027")
+    if full_year and not month:
+        return await u.message.reply_text(fit(holiday_year_text(year, today)))
+    await u.message.reply_text(fit(holiday_month_text(month or today.month, year, today)))
 
 
 ANIMALS_CAL = [("ជូត", "🐭"), ("ឆ្លូវ", "🐮"), ("ខាល", "🐯"), ("ថោះ", "🐰"), ("រោង", "🐲"), ("ម្សាញ់", "🐍"),
@@ -2681,19 +2768,43 @@ async def bmr(u, c):
     await u.message.reply_text("\n".join(lines))
 
 
+# (ពាក្យគន្លឹះក្នុងចំណងជើង, ការពន្យល់) - ជួរជាក់លាក់ជាងត្រូវនៅមុន
 FOREX_GLOSSARY = [
-    ("cpi", "CPI (សន្ទស្សន៍តម្លៃអ្នកប្រើប្រាស់): វាស់អតិផរណា។ ខ្ពស់ជាងការព្យាករណ៍ ជាធម្មតាធ្វើឱ្យរូបិយប័ណ្ណនោះកាន់តែរឹង"),
-    ("nonfarm", "NFP (ការងារក្រៅវិស័យកសិកម្ម): វាស់ការងារថ្មីរបស់សហរដ្ឋអាមេរិក ផលប៉ះពាល់ខ្ពស់ទៅលើទីផ្សារ"),
-    ("interest rate", "ការសម្រេចអត្រាការប្រាក់: ធនាគារកណ្តាលកំណត់ថ្លៃខ្ចីប្រាក់ ដែលប៉ះពាល់ដល់រូបិយប័ណ្ណ និងទីផ្សារ"),
-    ("fomc", "FOMC: គណៈកម្មការទីផ្សារបើកចំហនៃធនាគារកណ្តាលអាមេរិក ដែលសម្រេចអត្រាការប្រាក់"),
-    ("gdp", "GDP (ផលិតផលក្នុងស្រុកសរុប): វាស់កំណើនសេដ្ឋកិច្ច ខ្ពស់ជាង ឬទាបជាងការព្យាករណ៍ មានផលប៉ះពាល់"),
-    ("pmi", "PMI: ការស្ទង់មតិវិស័យផលិតកម្ម ឬសេវា។ លើ 50 មានន័យថាសេដ្ឋកិច្ចកំពុងពង្រីក"),
-    ("unemployment", "អត្រាអត់ការងារ: ភាគរយនៃអ្នកដែលស្វែងរកការងារ។ ទាបជាងការព្យាករណ៍ ជាទូទៅវិជ្ជមានចំពោះរូបិយប័ណ្ណ"),
+    (("cpi", "consumer price"), "CPI = សន្ទស្សន៍តម្លៃអ្នកប្រើប្រាស់ វាស់ការឡើងថ្លៃទំនិញ (អតិផរណា)"),
+    (("ppi", "producer price"), "PPI = សន្ទស្សន៍តម្លៃអ្នកផលិត វាស់ការឡើងថ្លៃនៅកម្រិតរោងចក្រ"),
+    (("pce",), "PCE = ការចំណាយប្រើប្រាស់ផ្ទាល់ខ្លួន ជារង្វាស់អតិផរណាដែលធនាគារកណ្តាលអាមេរិកផ្តោតលើ"),
+    (("non-farm", "nonfarm"), "NFP = ចំនួនការងារថ្មីក្រៅវិស័យកសិកម្មនៅអាមេរិក"),
+    (("unemployment claims", "jobless"), "Unemployment Claims = ចំនួនអ្នកដាក់ពាក្យសុំប្រាក់ឧបត្ថម្ភពេលអត់ការងារ"),
+    (("unemployment rate",), "Unemployment Rate = ភាគរយនៃអ្នកគ្មានការងារធ្វើ"),
+    (("employment",), "Employment Change = ការផ្លាស់ប្តូរចំនួនអ្នកមានការងារ"),
+    (("earnings", "wage"), "Earnings / Wage = ការផ្លាស់ប្តូរប្រាក់ឈ្នួលកម្មករ"),
+    (("gdp",), "GDP = ផលិតផលក្នុងស្រុកសរុប វាស់កំណើនសេដ្ឋកិច្ច"),
+    (("pmi",), "PMI = ការស្ទង់មតិអ្នកគ្រប់គ្រងការទិញ លើសពី ៥០ មានន័យថាវិស័យកំពុងរីក"),
+    (("retail sales",), "Retail Sales = ការលក់រាយ វាស់ការចំណាយរបស់ប្រជាជន"),
+    (("fomc",), "FOMC = គណៈកម្មការនៃធនាគារកណ្តាលអាមេរិកដែលកំណត់អត្រាការប្រាក់"),
+    (("funds rate", "bank rate", "cash rate", "refinancing rate", "policy rate", "interest rate", "overnight rate"),
+     "Interest Rate = អត្រាការប្រាក់គោលដែលធនាគារកណ្តាលកំណត់"),
+    (("monetary policy",), "Monetary Policy = គោលនយោបាយរូបិយវត្ថុ (ការប្រាក់ និងលំហូរប្រាក់)"),
+    (("press conference",), "Press Conference = សន្និសីទព័ត៌មានពន្យល់ពីការសម្រេចចិត្ត"),
+    (("speaks", "testifies"), "Speaks = សុន្ទរកថារបស់មន្ត្រីសំខាន់ ដែលអាចបង្ហាញទិសដៅគោលនយោបាយ"),
+    (("trade balance",), "Trade Balance = ជញ្ជីងពាណិជ្ជកម្ម (នាំចេញដកនាំចូល)"),
+    (("confidence", "sentiment"), "Consumer Confidence = កម្រិតទំនុកចិត្តលើសេដ្ឋកិច្ច"),
 ]
+
+
+def forex_explain(title):
+    low = title.lower()
+    return next((txt for keys, txt in FOREX_GLOSSARY if any(k in low for k in keys)), None)
+
+
 FOREX_IMPACT = {"High": "🔴 ខ្ពស់", "Medium": "🟠 មធ្យម", "Low": "🟢 ទាប", "Holiday": "⚪ ថ្ងៃឈប់សម្រាក"}
 
 
 async def forex_cmd(u, c):
+    term = args_text(c)
+    if term:  # /forex cpi
+        return await u.message.reply_text(
+            "📘 " + (forex_explain(term) or "មិនទាន់មានការពន្យល់ទេ។ សាក CPI, PPI, GDP, PMI, NFP, FOMC"))
     try:
         events = await get_json("https://nfs.faireconomy.media/ff_calendar_thisweek.json")
     except Exception:
@@ -2713,21 +2824,19 @@ async def forex_cmd(u, c):
     lines = ["💹 ព្រឹត្តិការណ៍ Forex ផលប៉ះពាល់ខ្ពស់", "(៣ ថ្ងៃខាងមុខ ម៉ោងភ្នំពេញ)", ""]
     if not rows:
         lines.append("គ្មានព្រឹត្តិការណ៍ផលប៉ះពាល់ខ្ពស់ក្នុង ៣ ថ្ងៃខាងមុខទេ")
-    glossary = set()
     for t, e in rows[:10]:
         title = e.get("title", "")
         local = t.astimezone(TZ)
         lines.append(f"• {local:%d-%m %H:%M} | {e.get('country', '')} | {FOREX_IMPACT.get(e.get('impact'), '')}")
         lines.append(f"  {title}")
         lines.append(f"  ការព្យាករណ៍: {e.get('forecast') or '-'} | តួលេខមុន: {e.get('previous') or '-'}")
-        for kw, txt in FOREX_GLOSSARY:
-            if kw in title.lower():
-                glossary.add(txt)
-    if glossary:
-        lines += ["", "📘 ការពន្យល់:"] + [f"• {g}" for g in sorted(glossary)]
+        explain = forex_explain(title)
+        if explain:
+            lines.append(f"  💡 {explain}")
+        lines.append("")
     lines += ["", "ℹ️ ការព្យាករណ៍ និងតួលេខមុនជាការប៉ាន់ស្មាន លទ្ធផលពិតអាចខុសពីនេះ",
               "🔗 https://www.forexfactory.com/calendar"]
-    await u.message.reply_text("\n".join(lines), disable_web_page_preview=True)
+    await u.message.reply_text(fit("\n".join(lines)), disable_web_page_preview=True)
 
 
 def queue_delete(chat_id, msg_id, seconds):
@@ -3149,8 +3258,8 @@ FEATURES = {"flood": "Anti-Flood", "link": "Anti-Link", "forward": "Anti-Forward
 DEFAULT_BLOCK = ["ចុចលីងទទួលរង្វាន់", "ចុចតំណទទួលរង្វាន់", "ចុចទីនេះទទួលរង្វាន់", "ចំណេញ ១០០%",
                  "free usdt", "free bitcoin", "claim your prize", "claim airdrop", "double your money",
                  "crypto giveaway"]
-URL_RE = re.compile(r"(?:https?://|www\.)[^\s<>]+|\b(?:[a-z0-9-]+\.)+(?:com|net|org|kh|io|co|me|info|xyz|ly|be|"
-                    r"gl|cc|top|vip|site|online|shop|app|link)\b(?:/[^\s<>]*)?", re.I)
+URL_RE = re.compile(r"(?:https?://|www\.)[!-;=?-~]+|(?<![a-z0-9-])(?:[a-z0-9-]+\.)+(?:com|net|org|kh|io|co|me|info|"
+                    r"xyz|ly|be|gl|cc|top|vip|site|online|shop|app|link|ru|tk|biz)(?![a-z0-9-])(?:/[!-;=?-~]*)?", re.I)
 FLOOD, RECENT_FLOODERS, RECENT_JOINS = {}, {}, {}
 
 
@@ -3178,9 +3287,14 @@ def has_word(text, word):
 
 def message_links(msg):
     links = URL_RE.findall(msg.text or msg.caption or "")
-    for e in list(msg.entities or []) + list(msg.caption_entities or []):
-        if e.type == "text_link":
-            links.append(e.url)
+    for entities, parse in ((msg.entities, msg.parse_entity), (msg.caption_entities, msg.parse_caption_entity)):
+        for e in entities or []:
+            if e.type == "text_link":
+                links.append(e.url)
+            elif e.type == "url":
+                url = parse(e)
+                if not URL_RE.search(url):  # regex រកមិនឃើញ ទើបបន្ថែម
+                    links.append(url)
     return links
 
 
@@ -3284,9 +3398,12 @@ async def moderate(u: Update, c: ContextTypes.DEFAULT_TYPE):
             extra = f"⚠️ ព្រមាន ({n}/3)" + ("\n🔇 បិទសំឡេង ១ ម៉ោង" if muted else "")
     except Exception as e:
         print(f"[សុវត្ថិភាព] ចាត់វិធានការមិនបាន: {e!r}")
-    notice = await c.bot.send_message(chat.id, f"⛔ {user.mention_html()} {reason}\n{extra}", parse_mode=parse)
     offenders = c.chat_data.setdefault("link_offenders", {})
-    offenders[notice.message_id] = (user.id, user.full_name)
+    try:
+        notice = await c.bot.send_message(chat.id, f"⛔ {user.mention_html()} {reason}\n{extra}", parse_mode=parse)
+        offenders[notice.message_id] = (user.id, user.full_name)
+    except Exception as e:
+        print(f"[សុវត្ថិភាព] ផ្ញើសារព្រមានមិនបាន: {e!r}")
     while len(offenders) > 100:
         offenders.pop(next(iter(offenders)))
 
@@ -3327,7 +3444,7 @@ async def unlock_chat(bot, chat_id):
     if not lock:
         return False
     try:
-        await bot.set_chat_permissions(chat_id, ChatPermissions(**lock["perms"]),
+        await bot.set_chat_permissions(chat_id, ChatPermissions.de_json(dict(lock["perms"]), bot),
                                        use_independent_chat_permissions=True)
     except Exception as e:
         print(f"[lockdown] បើកក្រុមមិនបាន {chat_id}: {e!r}")
@@ -3383,12 +3500,17 @@ async def captcha_button(u: Update, c: ContextTypes.DEFAULT_TYPE):
         await q.answer("❌ ខុស ៣ ដង")
         await remove(c.bot, chat.id, item["msg"])
         return await kick(c.bot, chat.id, user.id)
-    lock = DATA.get("locks", {}).get(str(chat.id))
-    perms = ChatPermissions(**lock["perms"]) if lock else (await c.bot.get_chat(chat.id)).permissions
-    await c.bot.restrict_chat_member(chat.id, user.id, perms or ChatPermissions.all_permissions(),
-                                     use_independent_chat_permissions=True)
-    DATA["captcha"].pop(key, None)
+    DATA["captcha"].pop(key, None)  # ឆ្លើយត្រូវ៖ ដកចេញពីបញ្ជី kick ភ្លាម
     save()
+    try:
+        lock = DATA.get("locks", {}).get(str(chat.id))
+        perms = (ChatPermissions.de_json(dict(lock["perms"]), c.bot) if lock
+                 else (await c.bot.get_chat(chat.id)).permissions)
+        await c.bot.restrict_chat_member(chat.id, user.id, perms or ChatPermissions.all_permissions(),
+                                         use_independent_chat_permissions=True)
+    except Exception as e:
+        print(f"[captcha] បើកសិទ្ធិមិនបាន {user.id}: {e!r}")
+        return await q.answer("✅ ត្រូវហើយ ប៉ុន្តែសូមប្រាប់ admin ឱ្យបើកសិទ្ធិ", show_alert=True)
     await q.answer("✅ ត្រឹមត្រូវ")
     await remove(c.bot, chat.id, item["msg"])
     await send_welcome(c.bot, chat.id, user)
@@ -3405,6 +3527,9 @@ async def security_sweep(ctx: ContextTypes.DEFAULT_TYPE):
         save()
         await remove(ctx.bot, chat_id, item["msg"])
         try:
+            m = await ctx.bot.get_chat_member(chat_id, user_id)
+            if m.status != "restricted" or m.can_send_messages:  # admin បានបើកសិទ្ធិ ឬចេញហើយ
+                continue
             await kick(ctx.bot, chat_id, user_id)
         except Exception as e:
             print(f"[captcha] kick មិនបាន {user_id}: {e!r}")
@@ -3422,6 +3547,13 @@ async def security_cmd(u, c):
         sec(cid)[c.args[0]] = c.args[1] == "on"
         save()
     lines = ["🛡 សុវត្ថិភាពក្រុម"]
+    try:
+        me = await c.bot.get_chat_member(cid, c.bot.id)
+        for attr, label in (("can_delete_messages", "លុបសារ"), ("can_restrict_members", "Ban/Restrict")):
+            ok = me.status == "administrator" and getattr(me, attr, False)
+            lines.append(f"{'✅' if ok else '⚠️ ខ្វះ'} សិទ្ធិ bot៖ {label}")
+    except Exception as e:
+        print(f"[សុវត្ថិភាព] ពិនិត្យសិទ្ធិមិនបាន: {e!r}")
     lines += [f"{'✅' if enabled(cid, k) else '❌'} {name} ({k})" for k, name in FEATURES.items()]
     lines += ["", "បើក/បិទ៖ /security flood off",
               "អនុញ្ញាតតំណ/channel៖ /allow youtube.com ឬ /allow @channel",
